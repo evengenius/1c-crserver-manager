@@ -10,6 +10,7 @@ The TCP tests use loopback or invalid host names, never an external service.
 from __future__ import annotations
 
 import io
+import fcntl
 import os
 from pathlib import Path
 import pty
@@ -49,12 +50,15 @@ systemctl() {
     case "$1" in
         is-active) return "${ACTIVE_RC:-0}" ;;
         stop) return "${STOP_RC:-0}" ;;
-        start) return 0 ;;
+        start) return "${START_RC:-0}" ;;
         *) return 99 ;;
     esac
 }
 '''
-COMMON = ["_trim_ws", "validate_repo_name", "instance_name_valid"]
+COMMON = ["_trim_ws", "validate_repo_name", "instance_name_valid", "validate_restore_archive",
+          "with_instance_lock", "restore_full_archive", "_do_backup_locked",
+          "_do_repo_backup_locked", "_do_repo_restore_locked", "_do_repo_rename_locked",
+          "_do_repo_delete_locked"]
 
 
 class RegressionTests(unittest.TestCase):
@@ -76,7 +80,8 @@ class RegressionTests(unittest.TestCase):
         self.env.update(TEST_ROOT=str(self.root), INST_REPO_DIR=str(self.repos),
                         BACKUP_DIR=str(self.backups), INSTANCES_DIR=str(self.instances),
                         INST_NAME="prod", INST_PORT="1542", CALL_LOG=str(self.root / "calls.log"),
-                        PROBE_MARKER=str(self.marker), LC_ALL="C", NO_COLOR="1")
+                        PROBE_MARKER=str(self.marker), LC_ALL="C", NO_COLOR="1",
+                        CRSERVER_LOCK_DIR=str(self.root / "locks"))
         # Avoid contacting the host's syslog from a generated cron script.
         binary_dir = self.root / "bin"
         binary_dir.mkdir()
@@ -342,6 +347,298 @@ if do_backup; then exit 0; else exit $?; fi'''
         archives = list(self.backups.glob("*.tar.gz"))
         self.assertEqual(len(archives), 1)
         self.assert_archive_data(archives[0], "repositories/repo/marker.txt")
+
+    def full_restore(self, *, extra: dict[str, str] | None = None,
+                     overrides: str = "", confirmation: str = "1\ny\n") -> subprocess.CompletedProcess[str]:
+        code = overrides + "\ndo_restore"
+        return self.run_shell(["do_restore"], code, data=confirmation, extra=extra)
+
+    def assert_full_original(self) -> None:
+        self.assertEqual((self.repo / "marker.txt").read_text(), "original")
+        self.assertFalse((self.root / "unexpected.txt").exists())
+
+    def build_malicious_archive(self, member: tarfile.TarInfo, *, single: bool = False) -> Path:
+        path = self.backups / ("prod_repo_repo_20260101_000000.tar.gz" if single
+                               else "prod_20260101_000000.tar.gz")
+        prefix = "repo" if single else "repositories"
+        with tarfile.open(path, "w:gz") as archive:
+            root = tarfile.TarInfo(prefix + "/")
+            root.type = tarfile.DIRTYPE
+            archive.addfile(root)
+            if member.isfile():
+                content = b"attack"
+                member.size = len(content)
+                archive.addfile(member, io.BytesIO(content))
+            else:
+                archive.addfile(member)
+        return path
+
+    def test_full_restore_staged_replace_and_rollback_copy(self) -> None:
+        self.make_restore_archive(single=False)
+        (self.repos / "stale.txt").write_text("old data")
+        result = self.full_restore()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual((self.repo / "marker.txt").read_text(), "restored")
+        self.assertFalse((self.repos / "stale.txt").exists(), "Restore must replace, not merge")
+        candidates = list(self.root.glob(".repositories.pre-restore.*/repositories"))
+        self.assertEqual(len(candidates), 1)
+        self.assertEqual((candidates[0] / "repo/marker.txt").read_text(), "original")
+        self.assertEqual((candidates[0] / "stale.txt").read_text(), "old data")
+        self.assertIn("stop crserver@prod.service", (self.root / "calls.log").read_text())
+        self.assertIn("start crserver@prod.service", (self.root / "calls.log").read_text())
+        self.assertEqual(list(self.root.glob(".crserver-restore.*")), [])
+
+    def test_full_restore_stopped_service_remains_stopped(self) -> None:
+        self.make_restore_archive(single=False)
+        result = self.full_restore(extra={"ACTIVE_RC": "3", "STOP_RC": "1"})
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual((self.repo / "marker.txt").read_text(), "restored")
+        calls = (self.root / "calls.log").read_text()
+        self.assertNotIn("stop crserver@prod.service", calls)
+        self.assertNotIn("start crserver@prod.service", calls)
+
+    def test_full_restore_rejects_wrong_root_without_stopping_service(self) -> None:
+        info = tarfile.TarInfo("something-else/marker.txt")
+        self.build_malicious_archive(info)
+        result = self.full_restore()
+        self.assertNotEqual(result.returncode, 0)
+        self.assert_full_original()
+        self.assertFalse((self.root / "calls.log").exists())
+
+    def test_full_restore_rejects_traversal_without_stopping_service(self) -> None:
+        member = tarfile.TarInfo("repositories/../../unexpected.txt")
+        self.build_malicious_archive(member)
+        result = self.full_restore()
+        self.assertNotEqual(result.returncode, 0)
+        self.assert_full_original()
+        self.assertFalse((self.root / "calls.log").exists())
+
+    def test_full_restore_rejects_symlink_without_stopping_service(self) -> None:
+        member = tarfile.TarInfo("repositories/link")
+        member.type = tarfile.SYMTYPE
+        member.linkname = "../../outside"
+        self.build_malicious_archive(member)
+        result = self.full_restore()
+        self.assertNotEqual(result.returncode, 0)
+        self.assert_full_original()
+        self.assertFalse((self.root / "calls.log").exists())
+
+    def test_full_restore_rejects_hardlinks_and_special_files(self) -> None:
+        for kind in (tarfile.LNKTYPE, tarfile.FIFOTYPE, tarfile.CHRTYPE):
+            with self.subTest(kind=kind):
+                member = tarfile.TarInfo("repositories/unsafe")
+                member.type = kind
+                member.linkname = "../../outside"
+                self.build_malicious_archive(member)
+                result = self.full_restore()
+                self.assertNotEqual(result.returncode, 0)
+                self.assert_full_original()
+                self.assertFalse((self.root / "calls.log").exists())
+
+    def test_full_restore_rejects_duplicate_entries(self) -> None:
+        path = self.make_restore_archive(single=False)
+        with tarfile.open(path, "w:gz") as archive:
+            for i in range(2):
+                root = tarfile.TarInfo("repositories/")
+                root.type = tarfile.DIRTYPE
+                archive.addfile(root)
+        result = self.full_restore()
+        self.assertNotEqual(result.returncode, 0)
+        self.assert_full_original()
+
+    def test_full_restore_unpack_failure_does_not_stop_or_change_working_data(self) -> None:
+        self.make_restore_archive(single=False)
+        result = self.full_restore(overrides='''tar() {
+    if [[ "$1" == -xzf ]]; then return 42; fi
+    command tar "$@"
+}''')
+        self.assertNotEqual(result.returncode, 0)
+        self.assert_full_original()
+        self.assertFalse((self.root / "calls.log").exists())
+        self.assertEqual(list(self.root.glob(".crserver-restore.*")), [])
+
+    def test_full_restore_move_failure_rolls_back(self) -> None:
+        self.make_restore_archive(single=False)
+        result = self.full_restore(overrides='''mv() {
+    if [[ "${4:-}" == "$INST_REPO_DIR" && "${3:-}" == */.crserver-restore.*/repositories ]]; then
+        return 42
+    fi
+    command mv "$@"
+}''')
+        self.assertNotEqual(result.returncode, 0)
+        self.assert_full_original()
+        self.assertEqual(list(self.root.glob(".repositories.pre-restore.*")), [])
+        self.assertIn("start crserver@prod.service", (self.root / "calls.log").read_text())
+
+    def test_full_restore_start_failure_rolls_back(self) -> None:
+        self.make_restore_archive(single=False)
+        result = self.full_restore(extra={"START_RC": "1"})
+        self.assertNotEqual(result.returncode, 0)
+        self.assert_full_original()
+        self.assertEqual(list(self.root.glob(".repositories.pre-restore.*")), [])
+
+    def test_full_restore_aborts_before_modification_on_stop_failure(self) -> None:
+        self.make_restore_archive(single=False)
+        result = self.full_restore(extra={"STOP_RC": "1"})
+        self.assertNotEqual(result.returncode, 0)
+        self.assert_full_original()
+        self.assertEqual(list(self.root.glob(".crserver-restore.*")), [])
+        self.assertEqual(list(self.root.glob(".repositories.pre-restore.*")), [])
+
+    def test_full_restore_refuses_root_as_target(self) -> None:
+        result = self.run_shell(["restore_full_archive"],
+                                'INST_REPO_DIR="/"; restore_full_archive "$TEST_ROOT/nonexistent"')
+        self.assertNotEqual(result.returncode, 0)
+        self.assert_full_original()
+
+    def test_full_backup_does_not_overwrite_existing_same_second_archive(self) -> None:
+        filename = self.backups / "prod_20260101_000000.tar.gz"
+        filename.write_bytes(b"existing-complete-backup")
+        result = self.run_shell(["do_backup"], "date() { echo 20260101_000000; }; do_backup")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(filename.read_bytes(), b"existing-complete-backup")
+        self.assertEqual(list(self.backups.glob(".*backup.*")), [])
+
+    def test_full_backup_respects_instance_lock(self) -> None:
+        lockdir = Path(self.env["CRSERVER_LOCK_DIR"])
+        lockdir.mkdir()
+        with open(lockdir / "prod.lock", "w") as lock:
+            fcntl.flock(lock.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            result = self.run_shell(["do_backup"], "do_backup")
+            self.assertEqual(result.returncode, 75, result.stderr)
+        self.assertEqual(list(self.backups.glob("*.tar.gz")), [])
+
+    def test_cron_backup_respects_instance_lock(self) -> None:
+        path = self.render_cron()
+        lockdir = Path(self.env["CRSERVER_LOCK_DIR"])
+        lockdir.mkdir()
+        with open(lockdir / "prod.lock", "w") as lock:
+            fcntl.flock(lock.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            result = subprocess.run(["bash", str(path)], env=self.env, cwd=self.root,
+                                    capture_output=True, timeout=10)
+        self.assertEqual(result.returncode, 75, result.stderr)
+        self.assertEqual(list(self.backups.glob("*.tar.gz")), [])
+
+    def test_repo_restore_rejects_symlink_archive(self) -> None:
+        member = tarfile.TarInfo("repo/unsafe")
+        member.type = tarfile.SYMTYPE
+        member.linkname = "../../outside"
+        self.build_malicious_archive(member, single=True)
+        result = self.run_shell(["do_repo_restore"], "do_repo_restore", data="1\n")
+        self.assertNotEqual(result.returncode, 0)
+        self.assert_full_original()
+        self.assertFalse((self.root / "calls.log").exists())
+
+    def test_cron_backup_removes_temporary_file_on_source_failure(self) -> None:
+        path = self.render_cron()
+        shutil.rmtree(self.repos)
+        result = subprocess.run(["bash", str(path)], env=self.env, cwd=self.root,
+                                capture_output=True, timeout=10)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(list(self.backups.glob(".*backup.*")), [])
+
+    def test_repo_backup_tar_failure_restarts_service_and_removes_partial(self) -> None:
+        code = '''tar() {
+    if [[ "$1" == -czf ]]; then return 42; fi
+    command tar "$@"
+}
+do_repo_backup'''
+        result = self.run_shell(["do_repo_backup"], code, data="y\n")
+        self.assertNotEqual(result.returncode, 0)
+        self.assert_full_original()
+        self.assertEqual(list(self.backups.glob("*.tar.gz")), [])
+        self.assertEqual(list(self.backups.glob(".*backup.*")), [])
+        self.assertIn("start crserver@prod.service", (self.root / "calls.log").read_text())
+
+    def test_repo_backup_term_restores_running_service(self) -> None:
+        code = '''tar() {
+    if [[ "$1" == -czf ]]; then kill -TERM "$BASHPID"; return 42; fi
+    command tar "$@"
+}
+do_repo_backup'''
+        result = self.run_shell(["do_repo_backup"], code, data="y\n")
+        self.assertNotEqual(result.returncode, 0)
+        self.assert_full_original()
+        self.assertEqual(list(self.backups.glob("*.tar.gz")), [])
+        self.assertEqual(list(self.backups.glob(".*backup.*")), [])
+        self.assertIn("start crserver@prod.service", (self.root / "calls.log").read_text())
+
+    def test_repo_backup_does_not_overwrite_existing_archive(self) -> None:
+        original = self.backups / "prod_repo_repo_20260101_000000.tar.gz"
+        original.write_bytes(b"valid-previous")
+        result = self.run_shell(["do_repo_backup"],
+                                'date() { echo 20260101_000000; }; do_repo_backup', data="n\n")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(original.read_bytes(), b"valid-previous")
+        self.assertEqual(list(self.backups.glob(".*backup.*")), [])
+
+    def test_repo_delete_respects_instance_lock(self) -> None:
+        lockdir = Path(self.env["CRSERVER_LOCK_DIR"])
+        lockdir.mkdir()
+        with open(lockdir / "prod.lock", "w") as lock:
+            fcntl.flock(lock.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            result = self.run_shell(["do_repo_delete"], "do_repo_delete", data="repo\n")
+        self.assertEqual(result.returncode, 75, result.stderr)
+        self.assert_full_original()
+
+    def test_repo_restore_respects_instance_lock(self) -> None:
+        self.make_restore_archive(single=True)
+        lockdir = Path(self.env["CRSERVER_LOCK_DIR"])
+        lockdir.mkdir()
+        with open(lockdir / "prod.lock", "w") as lock:
+            fcntl.flock(lock.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            result = self.run_shell(["do_repo_restore"], "do_repo_restore", data="1\n1\nrepo\n")
+        self.assertEqual(result.returncode, 75, result.stderr)
+        self.assert_full_original()
+
+    def test_full_restore_respects_instance_lock(self) -> None:
+        self.make_restore_archive(single=False)
+        lockdir = Path(self.env["CRSERVER_LOCK_DIR"])
+        lockdir.mkdir()
+        with open(lockdir / "prod.lock", "w") as lock:
+            fcntl.flock(lock.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            result = self.full_restore()
+        self.assertEqual(result.returncode, 75, result.stderr)
+        self.assert_full_original()
+
+    def test_full_backup_creates_private_file(self) -> None:
+        result = self.run_shell(["do_backup"], "do_backup")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        backup, = list(self.backups.glob("*.tar.gz"))
+        self.assertEqual(backup.stat().st_mode & 0o777, 0o600)
+
+    def test_full_backup_restore_roundtrip_from_gnu_tar(self) -> None:
+        backup = self.run_shell(["do_backup"], "do_backup")
+        self.assertEqual(backup.returncode, 0, backup.stderr)
+        (self.repo / "marker.txt").write_text("modified")
+        (self.repos / "stale.txt").write_text("stale")
+        restored = self.full_restore()
+        self.assertEqual(restored.returncode, 0, restored.stderr)
+        self.assert_full_original()
+        self.assertFalse((self.repos / "stale.txt").exists())
+
+    def test_repo_backup_restore_roundtrip_from_gnu_tar(self) -> None:
+        backup = self.run_shell(["do_repo_backup"], "do_repo_backup", data="n\n")
+        self.assertEqual(backup.returncode, 0, backup.stderr)
+        (self.repo / "marker.txt").write_text("modified")
+        restored = self.run_shell(["do_repo_restore"], "do_repo_restore",
+                                  data="1\n1\nrepo\n")
+        self.assertEqual(restored.returncode, 0, restored.stderr)
+        self.assert_full_original()
+
+    def test_full_restore_rejects_absolute_archive_path(self) -> None:
+        member = tarfile.TarInfo("/repositories/marker.txt")
+        self.build_malicious_archive(member)
+        result = self.full_restore()
+        self.assertNotEqual(result.returncode, 0)
+        self.assert_full_original()
+        self.assertFalse((self.root / "calls.log").exists())
+
+    def test_full_restore_refuses_critical_system_directory(self) -> None:
+        result = self.run_shell(["restore_full_archive"],
+                                'INST_REPO_DIR="/etc"; restore_full_archive "$TEST_ROOT/nonexistent"')
+        self.assertNotEqual(result.returncode, 0)
+        self.assert_full_original()
 
     def probe(self, host: str, port: str) -> subprocess.CompletedProcess[str]:
         body = function("do_tools_menu")
