@@ -1,0 +1,74 @@
+name: Verify reviewed safety fixes
+
+on:
+  push:
+    branches: [automation/review-fixes-20261215]
+
+permissions:
+  contents: write
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Apply version-pinned fixes and run all 37 regression tests
+        run: python3 .review-fixes/apply_fixes.py . --apply --diff review-fixes.patch
+      - name: Check complete script syntax and ShellCheck warnings
+        run: |
+          bash -n crserver-manager.sh
+          shellcheck --version
+          shellcheck --severity=warning --shell=bash --exclude=SC2155,SC2128,SC1091 crserver-manager.sh
+          git diff --check
+      - name: Verify installed regression tests
+        run: python3 -m unittest discover -s tests -p 'test_review_regressions.py' -v
+      - name: Smoke test in Debian 12
+        run: |
+          docker run --rm -v "$PWD":/work:ro -w /work debian:12 bash -c '
+            set -euo pipefail
+            bash -n crserver-manager.sh
+            bash crserver-manager.sh version
+            bash crserver-manager.sh help >/dev/null
+            echo "smoke OK"
+          '
+      - name: Store tested Git blobs without updating any branch
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python3 - <<'PY'
+          import hashlib
+          import json
+          import os
+          from pathlib import Path
+          from urllib.request import Request, urlopen
+
+          endpoint = "https://api.github.com/repos/evengenius/1c-crserver-manager/git/blobs"
+          for name in ("crserver-manager.sh", ".github/workflows/ci.yml", "tests/test_review_regressions.py"):
+              data = Path(name).read_bytes()
+              expected = hashlib.sha1(f"blob {len(data)}\0".encode() + data).hexdigest()
+              payload = json.dumps({"content": data.decode("utf-8"), "encoding": "utf-8"}).encode()
+              request = Request(endpoint, data=payload, method="POST", headers={
+                  "Authorization": "Bearer " + os.environ["GH_TOKEN"],
+                  "Accept": "application/vnd.github+json",
+                  "Content-Type": "application/json",
+                  "X-GitHub-Api-Version": "2022-11-28",
+              })
+              with urlopen(request, timeout=30) as response:
+                  result = json.load(response)
+              if result["sha"] != expected:
+                  raise RuntimeError("Git blob integrity mismatch: " + name)
+              print("REVIEW_BLOB " + json.dumps({"path": name, "sha": expected}))
+          PY
+      - name: Save tested files and patch for inspection
+        uses: actions/upload-artifact@v4
+        with:
+          name: reviewed-safety-fixes
+          include-hidden-files: true
+          path: |
+            crserver-manager.sh
+            .github/workflows/ci.yml
+            tests/test_review_regressions.py
+            review-fixes.patch

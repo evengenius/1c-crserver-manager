@@ -1,0 +1,370 @@
+#!/usr/bin/env python3
+"""Dependency-free regression tests; never execute the manager's entrypoint.
+
+Only selected function definitions are loaded into a child Bash. systemctl,
+chown, sleep, user discovery, and the interactive repository selector are
+stubbed. Hard-coded /tmp/crserver-tar.log is relocated to each test's private
+directory. Actual file operations and tar/gzip run ONLY on temporary test data.
+The TCP tests use loopback or invalid host names, never an external service.
+"""
+from __future__ import annotations
+
+import io
+import os
+from pathlib import Path
+import pty
+import re
+import shlex
+import shutil
+import socket
+import subprocess
+import tarfile
+import tempfile
+import time
+import unittest
+
+SOURCE_PATH = Path(os.environ.get("CRSERVER_SCRIPT", Path(__file__).resolve().parents[1] / "crserver-manager.sh"))
+SOURCE = SOURCE_PATH.read_text(encoding="utf-8")
+
+
+def function(name: str) -> str:
+    match = re.search(rf"^{re.escape(name)}\(\) \{{\n.*?^\}}(?=\n|$)", SOURCE, re.MULTILINE | re.DOTALL)
+    if not match:
+        raise AssertionError(f"Function not found: {name} in {SOURCE_PATH}")
+    return match[0]
+
+
+MOCKS = r'''
+log_info() { :; }
+log_warn() { :; }
+log_step() { :; }
+log_error() { printf '%s\n' "$*" >&2; }
+get_primary_ip() { printf '%s\n' 127.0.0.1; }
+detect_1c_user() { SVC_USER=''; SVC_GROUP=''; }
+_select_repo_interactive() { repo_chosen="${SELECTED_REPO:-repo}"; }
+sleep() { :; }
+chown() { printf 'chown\n' >> "$CALL_LOG"; }
+systemctl() {
+    printf '%s\n' "$*" >> "$CALL_LOG"
+    case "$1" in
+        is-active) return "${ACTIVE_RC:-0}" ;;
+        stop) return "${STOP_RC:-0}" ;;
+        start) return 0 ;;
+        *) return 99 ;;
+    esac
+}
+'''
+COMMON = ["_trim_ws", "validate_repo_name", "instance_name_valid"]
+
+
+class RegressionTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.temporary = tempfile.TemporaryDirectory(prefix="crserver-regression-")
+        self.addCleanup(self.temporary.cleanup)
+        self.root = Path(self.temporary.name)
+        self.repos = self.root / "repositories"
+        self.repo = self.repos / "repo"
+        self.repo.mkdir(parents=True)
+        (self.repo / "marker.txt").write_text("original", encoding="utf-8")
+        self.backups = self.root / "backups"
+        self.backups.mkdir()
+        self.instances = self.root / "instances"
+        self.instances.mkdir()
+        self.marker = self.root / "command-executed"
+        self.env = {k: v for k, v in os.environ.items()
+                    if k not in ("BASH_ENV", "ENV") and not k.startswith("BASH_FUNC_")}
+        self.env.update(TEST_ROOT=str(self.root), INST_REPO_DIR=str(self.repos),
+                        BACKUP_DIR=str(self.backups), INSTANCES_DIR=str(self.instances),
+                        INST_NAME="prod", INST_PORT="1542", CALL_LOG=str(self.root / "calls.log"),
+                        PROBE_MARKER=str(self.marker), LC_ALL="C", NO_COLOR="1")
+        # Avoid contacting the host's syslog from a generated cron script.
+        binary_dir = self.root / "bin"
+        binary_dir.mkdir()
+        logger = binary_dir / "logger"
+        logger.write_text("#!/bin/sh\nexit 0\n")
+        logger.chmod(0o755)
+        self.env["PATH"] = str(binary_dir) + os.pathsep + self.env.get("PATH", "/usr/bin:/bin")
+
+    def run_shell(self, names: list[str], code: str, *, data: str = "", tty: bool = False,
+                  extra: dict[str, str] | None = None) -> subprocess.CompletedProcess[str]:
+        definitions = "\n\n".join(function(name) for name in dict.fromkeys(COMMON + names))
+        definitions = definitions.replace("/tmp/crserver-tar.log", '"${TEST_ROOT}/tar.log"')
+        script = "set -euo pipefail\n" + definitions + "\n" + MOCKS + "\n" + code
+        env = self.env | (extra or {})
+        if not tty:
+            return subprocess.run(["bash", "-c", script], input=data, text=True, capture_output=True,
+                                  env=env, cwd=self.root, timeout=10)
+        master, slave = pty.openpty()
+        try:
+            result = subprocess.run(["bash", "-c", script], input=data, text=True, stdout=slave,
+                                    stderr=subprocess.PIPE, env=env, cwd=self.root, timeout=10)
+        finally:
+            os.close(slave)
+            os.close(master)
+        return subprocess.CompletedProcess(result.args, result.returncode, "", result.stderr)
+
+    def archive_call(self, overrides: str = "", target: str = "repo", *, tty: bool = False,
+                     output: str = "copy.tar.gz") -> subprocess.CompletedProcess[str]:
+        call = (overrides + f'\nif make_tar_archive "$TEST_ROOT/{output}" "$INST_REPO_DIR" '
+                + shlex.quote(target) + ' "$TEST_ROOT/archive.log"; then exit 0; else exit $?; fi')
+        return self.run_shell(["make_tar_archive"], call, tty=tty)
+
+    def assert_archive_data(self, path: Path, member: str = "repo/marker.txt", value: bytes = b"original") -> None:
+        with tarfile.open(path, "r:gz") as archive:
+            stream = archive.extractfile(member)
+            self.assertIsNotNone(stream)
+            self.assertEqual(stream.read(), value)
+
+    def test_archive_roundtrip_non_tty(self) -> None:
+        result = self.archive_call()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assert_archive_data(self.root / "copy.tar.gz")
+
+    def test_archive_roundtrip_tty(self) -> None:
+        result = self.archive_call("pv() { cat; }", tty=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assert_archive_data(self.root / "copy.tar.gz")
+
+    def test_archive_rejects_missing_source(self) -> None:
+        result = self.archive_call(target="missing")
+        self.assertNotEqual(result.returncode, 0, "Missing source reported as a successful backup")
+
+    def test_archive_reports_gzip_failure(self) -> None:
+        result = self.archive_call("pv() { cat; }\ngzip() { cat >/dev/null; return 42; }", tty=True)
+        self.assertEqual(result.returncode, 42, result.stderr)
+
+    def test_archive_reports_pv_failure(self) -> None:
+        result = self.archive_call("pv() { cat; return 23; }", tty=True)
+        self.assertEqual(result.returncode, 23, result.stderr)
+
+    def test_archive_reports_tar_failure(self) -> None:
+        result = self.archive_call("pv() { cat; }\ntar() { return 17; }", tty=True)
+        self.assertEqual(result.returncode, 17, result.stderr)
+
+    def test_archive_reports_du_failure(self) -> None:
+        result = self.archive_call("pv() { cat; }\ndu() { return 19; }", tty=True)
+        self.assertEqual(result.returncode, 19, result.stderr)
+
+    def test_archive_handles_leading_hyphen(self) -> None:
+        shutil.copytree(self.repo, self.repos / "-repo")
+        result = self.archive_call(target="-repo")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assert_archive_data(self.root / "copy.tar.gz", "-repo/marker.txt")
+
+    def test_valid_ipv4_and_cidr(self) -> None:
+        for value in ("0.0.0.0", "127.0.0.1", "255.255.255.255", "10.20.30.40/0", "10.20.30.40/32"):
+            with self.subTest(value=value):
+                result = self.run_shell(["validate_ip"], "validate_ip " + shlex.quote(value))
+                self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_invalid_ipv4_and_cidr(self) -> None:
+        for value in ("", "1.2.3", "256.1.1.1", "01.2.3.4", "1.2.3.4/33", "1.2.3.4/-1", "1.2.3.4/1/2", "1.2.3.4;id"):
+            with self.subTest(value=value):
+                result = self.run_shell(["validate_ip"], "validate_ip " + shlex.quote(value))
+                self.assertNotEqual(result.returncode, 0)
+
+    def test_ip_octet_integer_overflow_is_rejected(self) -> None:
+        result = self.run_shell(["validate_ip"], "validate_ip 18446744073709551616.0.0.1")
+        self.assertNotEqual(result.returncode, 0)
+
+    def test_cidr_integer_overflow_is_rejected(self) -> None:
+        result = self.run_shell(["validate_ip"], "validate_ip 1.2.3.4/18446744073709551616")
+        self.assertNotEqual(result.returncode, 0)
+
+    def test_cidr_leading_zero_is_rejected(self) -> None:
+        result = self.run_shell(["validate_ip"], "validate_ip 1.2.3.4/024")
+        self.assertNotEqual(result.returncode, 0)
+
+    def test_cidr_invalid_octal_does_not_raise_arithmetic_diagnostic(self) -> None:
+        result = self.run_shell(["validate_ip"], "validate_ip 1.2.3.4/08")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(result.stderr, "")
+
+    def make_config(self, path: Path) -> None:
+        path.write_text('VERSION="8.3.25.1000"\nREPO_PORT="1542"\nREPO_DIR="/var/1c/repo-test"\nLOG_DIR="/var/log/1c/test"\n')
+
+    def test_instance_exists_accepts_valid_name(self) -> None:
+        self.make_config(self.instances / "prod.conf")
+        result = self.run_shell(["instance_exists"], 'instance_exists prod')
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_instance_exists_rejects_parent_traversal(self) -> None:
+        self.make_config(self.root / "outside.conf")
+        result = self.run_shell(["instance_exists"], 'instance_exists ../outside')
+        self.assertNotEqual(result.returncode, 0)
+
+    def test_instance_load_accepts_valid_config(self) -> None:
+        self.make_config(self.instances / "prod.conf")
+        result = self.run_shell(["instance_load"], 'instance_load prod; [[ "$INST_VERSION" == 8.3.25.1000 ]]')
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_instance_load_rejects_parent_traversal(self) -> None:
+        self.make_config(self.root / "outside.conf")
+        result = self.run_shell(["instance_load"], 'instance_load ../outside')
+        self.assertNotEqual(result.returncode, 0)
+
+    def test_instance_load_does_not_execute_config(self) -> None:
+        self.make_config(self.instances / "prod.conf")
+        path = self.instances / "prod.conf"
+        path.write_text(path.read_text().replace("8.3.25.1000", f"$(touch {self.marker})"))
+        result = self.run_shell(["instance_load"], 'instance_load prod')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertFalse(self.marker.exists())
+
+    def test_rename_aborts_on_stop_failure(self) -> None:
+        result = self.run_shell(["do_repo_rename"], "do_repo_rename", data="renamed\n", extra={"STOP_RC": "1"})
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual((self.repo / "marker.txt").read_text(), "original")
+        self.assertFalse((self.repos / "renamed").exists())
+
+    def test_rename_succeeds_after_stop(self) -> None:
+        result = self.run_shell(["do_repo_rename"], "do_repo_rename", data="renamed\n")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual((self.repos / "renamed/marker.txt").read_text(), "original")
+        self.assertIn("start crserver@prod.service", (self.root / "calls.log").read_text())
+
+    def test_delete_aborts_on_stop_failure(self) -> None:
+        result = self.run_shell(["do_repo_delete"], "do_repo_delete", data="repo\n", extra={"STOP_RC": "1"})
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual((self.repo / "marker.txt").read_text(), "original")
+
+    def test_delete_succeeds_after_stop(self) -> None:
+        result = self.run_shell(["do_repo_delete"], "do_repo_delete", data="repo\n")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertFalse(self.repo.exists())
+
+    def test_repo_backup_aborts_on_stop_failure_and_clears_traps(self) -> None:
+        code = 'if do_repo_backup; then rc=0; else rc=$?; fi; [[ -z "$(trap -p INT TERM)" ]] || exit 77; exit "$rc"'
+        result = self.run_shell(["do_repo_backup"], code, data="y\n", extra={"STOP_RC": "1"})
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertEqual(list(self.backups.glob("*.tar.gz")), [])
+
+    def test_repo_backup_succeeds_and_handles_leading_hyphen(self) -> None:
+        shutil.copytree(self.repo, self.repos / "-repo")
+        result = self.run_shell(["do_repo_backup"], "do_repo_backup", data="n\n", extra={"SELECTED_REPO": "-repo"})
+        self.assertEqual(result.returncode, 0, result.stderr)
+        archives = list(self.backups.glob("*.tar.gz"))
+        self.assertEqual(len(archives), 1)
+        self.assert_archive_data(archives[0], "-repo/marker.txt")
+
+    def make_restore_archive(self, *, single: bool) -> Path:
+        filename = "prod_repo_repo_20260101_000000.tar.gz" if single else "prod_20260101_000000.tar.gz"
+        path = self.backups / filename
+        prefix = "repo" if single else "repositories/repo"
+        with tarfile.open(path, "w:gz") as archive:
+            directory = tarfile.TarInfo(prefix + "/")
+            directory.type = tarfile.DIRTYPE
+            directory.mode = 0o750
+            archive.addfile(directory)
+            payload = b"restored"
+            entry = tarfile.TarInfo(prefix + "/marker.txt")
+            entry.size = len(payload)
+            entry.mode = 0o640
+            archive.addfile(entry, io.BytesIO(payload))
+        return path
+
+    def test_full_restore_aborts_on_stop_failure(self) -> None:
+        self.make_restore_archive(single=False)
+        result = self.run_shell(["do_restore"], "do_restore", data="1\ny\n", extra={"STOP_RC": "1"})
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual((self.repo / "marker.txt").read_text(), "original")
+
+    def test_repo_restore_aborts_on_stop_failure(self) -> None:
+        self.make_restore_archive(single=True)
+        result = self.run_shell(["do_repo_restore"], "do_repo_restore", data="1\n1\nrepo\n", extra={"STOP_RC": "1"})
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual((self.repo / "marker.txt").read_text(), "original")
+        self.assertEqual(list(self.repos.glob("repo.pre-restore.*")), [])
+
+    def test_repo_restore_succeeds_after_stop(self) -> None:
+        self.make_restore_archive(single=True)
+        result = self.run_shell(["do_repo_restore"], "do_repo_restore", data="1\n1\nrepo\n")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual((self.repo / "marker.txt").read_text(), "restored")
+        rollback = list(self.repos.glob("repo.pre-restore.*"))
+        self.assertEqual(len(rollback), 1)
+        self.assertEqual((rollback[0] / "marker.txt").read_text(), "original")
+
+    def test_full_restore_does_not_offer_single_repo_archive(self) -> None:
+        path = self.make_restore_archive(single=True)
+        result = self.run_shell(["do_restore"], "do_restore", data="0\n")
+        self.assertNotIn(path.name, result.stdout)
+
+    def test_full_restore_still_offers_full_archive(self) -> None:
+        path = self.make_restore_archive(single=False)
+        result = self.run_shell(["do_restore"], "do_restore", data="0\n")
+        self.assertIn(path.name, result.stdout)
+
+    def test_full_backup_rejects_source_disappearing_before_tar(self) -> None:
+        code = r'''tar() {
+    if [[ "$1" == -czf ]]; then command rm -rf -- "$INST_REPO_DIR"; fi
+    command tar "$@"
+}
+if do_backup; then exit 0; else exit $?; fi'''
+        result = self.run_shell(["do_backup"], code)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(list(self.backups.glob("*.tar.gz")), [])
+
+    def test_full_backup_roundtrip(self) -> None:
+        result = self.run_shell(["do_backup"], "do_backup")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        archives = list(self.backups.glob("*.tar.gz"))
+        self.assertEqual(len(archives), 1)
+        self.assert_archive_data(archives[0], "repositories/repo/marker.txt")
+
+    def render_cron(self) -> Path:
+        text = function("do_setup_cron_backup")
+        template = text.split('cat > "$cron_script" << EOFCRON\n', 1)[1].split("\nEOFCRON", 1)[0]
+        code = "keep_days=30; keep_last=0\ncat << EOFCRON\n" + template + "\nEOFCRON\n"
+        result = self.run_shell([], code)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        path = self.root / "generated-cron.sh"
+        path.write_text(result.stdout)
+        subprocess.run(["bash", "-n", str(path)], check=True)
+        return path
+
+    def test_cron_missing_source_does_not_rotate_away_previous_backup(self) -> None:
+        old = self.backups / "prod_20200101_000000.tar.gz"
+        old.write_bytes(b"previous backup")
+        timestamp = time.time() - 40 * 86400
+        os.utime(old, (timestamp, timestamp))
+        shutil.rmtree(self.repos)
+        path = self.render_cron()
+        result = subprocess.run(["bash", str(path)], env=self.env, cwd=self.root, capture_output=True, timeout=10)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertTrue(old.exists(), "Failed backup must not rotate away the old backup")
+        self.assertEqual(list(self.backups.glob("*.tar.gz")), [old])
+
+    def test_cron_roundtrip(self) -> None:
+        path = self.render_cron()
+        result = subprocess.run(["bash", str(path)], env=self.env, cwd=self.root, capture_output=True, timeout=10)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        archives = list(self.backups.glob("*.tar.gz"))
+        self.assertEqual(len(archives), 1)
+        self.assert_archive_data(archives[0], "repositories/repo/marker.txt")
+
+    def probe(self, host: str, port: str) -> subprocess.CompletedProcess[str]:
+        body = function("do_tools_menu")
+        match = re.search(r'^\s*if (timeout 3 bash -c .*?) 2>/dev/null; then$', body, re.MULTILINE)
+        self.assertIsNotNone(match)
+        code = f"test_ip={shlex.quote(host)}\nINST_PORT={shlex.quote(port)}\n" + match[1]
+        return self.run_shell([], code)
+
+    def test_tcp_probe_does_not_execute_host_input(self) -> None:
+        self.probe('$(printf injected > "$PROBE_MARKER")', "1")
+        self.assertFalse(self.marker.exists(), "Host input was executed as shell code")
+
+    def test_tcp_probe_does_not_execute_port_input(self) -> None:
+        self.probe("127.0.0.1", '$(printf injected > "$PROBE_MARKER")')
+        self.assertFalse(self.marker.exists(), "Port input was executed as shell code")
+
+    def test_tcp_probe_connects_to_loopback(self) -> None:
+        with socket.socket() as listener:
+            listener.bind(("127.0.0.1", 0))
+            listener.listen(1)
+            result = self.probe("127.0.0.1", str(listener.getsockname()[1]))
+            self.assertEqual(result.returncode, 0, result.stderr)
+
+
+if __name__ == "__main__":
+    unittest.main()
