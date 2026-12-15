@@ -1,0 +1,146 @@
+name: Validate v2.5.0 cold backups and crash recovery
+
+on:
+  push:
+    branches: [automation/verify-consistency-v2.5.0-20261215]
+
+permissions:
+  contents: write
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Apply exact patch to current main
+        shell: bash
+        run: |
+          set -euo pipefail
+          xz -dc .bootstrap-v2.5.0.patch.xz > "$RUNNER_TEMP/next.patch"
+          git apply --check "$RUNNER_TEMP/next.patch"
+          git apply "$RUNNER_TEMP/next.patch"
+          git diff --check
+          git diff --stat
+          bash -n crserver-manager.sh
+
+      - name: Update README and CHANGELOG for v2.5.0
+        shell: bash
+        run: |
+          python3 - <<'PYDOC'
+          from pathlib import Path
+          readme = Path("README.md")
+          src = readme.read_text(encoding="utf-8")
+          old = "Текущая версия: **2.4.0**"
+          assert src.count(old) == 1, "unexpected README version"
+          src = src.replace(old, "Текущая версия: **2.5.0**", 1)
+          key = "С v2.4.0 восстановление выполняется через staging-каталог"
+          assert src.count(key) == 1, "README section moved"
+          note = ("**Изменение поведения v2.5.0:** резервное копирование при работающем "
+                  "`crserver` теперь **останавливает службу на время tar**, затем запускает её. "
+                  "Это касается CLI, меню и **вновь созданных** cron-скриптов; "
+                  "планируйте простой и пересоздайте существующие cron-задания. "
+                  "Для CLI удаления отдельного хранилища обязателен `repo delete <имя> --force`. "
+                  "Для аварийного возврата сохранённого каталога есть `recovery status` / "
+                  "`recovery restore-missing` и соответствующие команды для отдельного хранилища. "
+                  "Детали — в [документации](docs/RESTORE_SAFETY.md).\n\n")
+          src = src.replace(key, note + key, 1)
+          readme.write_text(src, encoding="utf-8")
+          changelog = Path("CHANGELOG.md")
+          text = changelog.read_text(encoding="utf-8")
+          anchor = "## [2.4.0] — 2026-12-15"
+          assert text.count(anchor) == 1, "CHANGELOG changed"
+          entry = """## [2.5.0] — 2026-12-15
+          
+          ### Важное изменение поведения
+          - Полные и отдельные резервные копии теперь холодные: если служба работала,
+            менеджер временно останавливает `crserver` на время `tar` и затем
+            возобновляет. **Ожидается простой на время архивации.**
+          - Автоматический cron пересоздаётся через меню: уже установленные скрипты
+            остаются прежними и продолжают горячее копирование до обновления.
+          - Защита от перезаписи архива реализована атомарным `link(2)`, ротация
+            выполняется только после успешного восстановления работы службы.
+          - CLI `repo backup/delete/rename/restore` использует общие защищённые
+            функции меню и блокировку `flock`; для `repo delete` требуется `--force`.
+          - Одно хранилище восстанавливается через проверенный staging/rollback,
+            со страховкой при ошибке запуска службы.
+          - Новые CLI-команды `recovery status|restore-missing` и
+            `recovery repo-status|repo-restore-missing <имя>` для диагностики и
+            осторожного возврата отсутствующих каталогов после аварии.
+          - 99 регрессионных тестов и обновлённое руководство в
+            `docs/RESTORE_SAFETY.md`.
+          
+          """
+          text = text.replace(anchor, entry + anchor, 1)
+          changelog.write_text(text, encoding="utf-8")
+          PYDOC
+          git diff --check
+
+      - name: Run 99 regression tests
+        run: python3 -m unittest discover -s tests -p 'test_review_regressions.py' -v
+
+      - name: ShellCheck and syntax
+        run: |
+          bash -n crserver-manager.sh
+          shellcheck --severity=warning --shell=bash --exclude=SC2155,SC2128,SC1091 crserver-manager.sh
+
+      - name: Docker Debian 12 smoke test
+        run: |
+          docker run --rm -v "$PWD":/work:ro -w /work debian:12 bash -c '
+            set -euo pipefail
+            bash -n crserver-manager.sh
+            bash crserver-manager.sh version
+            bash crserver-manager.sh help >/dev/null
+            echo "smoke OK"
+          '
+
+      - name: Store only tested file versions as Git blobs
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python3 - <<'PY'
+          import hashlib
+          import json
+          import os
+          from pathlib import Path
+          from urllib.request import Request, urlopen
+
+          repo = os.environ["GITHUB_REPOSITORY"]
+          endpoint = f"https://api.github.com/repos/{repo}/git/blobs"
+          paths = (
+              "crserver-manager.sh",
+              "tests/test_review_regressions.py",
+              "docs/RESTORE_SAFETY.md",
+              "README.md",
+              "CHANGELOG.md",
+          )
+          for name in paths:
+              data = Path(name).read_bytes()
+              expected = hashlib.sha1(f"blob {len(data)}\0".encode() + data).hexdigest()
+              body = json.dumps({"content": data.decode("utf-8"), "encoding": "utf-8"}).encode()
+              request = Request(endpoint, method="POST", data=body, headers={
+                  "Authorization": "Bearer " + os.environ["GH_TOKEN"],
+                  "Accept": "application/vnd.github+json",
+                  "Content-Type": "application/json",
+                  "X-GitHub-Api-Version": "2022-11-28",
+              })
+              with urlopen(request, timeout=30) as response:
+                  result = json.load(response)
+              if result["sha"] != expected:
+                  raise RuntimeError("Git blob integrity mismatch: " + name)
+              print("NEXT_BLOB " + json.dumps({"path": name, "sha": expected}), flush=True)
+          PY
+
+      - name: Upload evidence for inspection
+        uses: actions/upload-artifact@v4
+        with:
+          name: verified-v2.5.0-backup-recovery
+          path: |
+            crserver-manager.sh
+            tests/test_review_regressions.py
+            docs/RESTORE_SAFETY.md
+            README.md
+            CHANGELOG.md
+          if-no-files-found: error
