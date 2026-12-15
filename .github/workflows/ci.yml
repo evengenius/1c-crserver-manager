@@ -61,3 +61,11 @@ jobs:
               bash crserver-manager.sh help >/dev/null
               echo "smoke OK"
             '
+
+  regression-tests:
+    runs-on: ubuntu-latest
+    name: Regression tests (isolated Bash functions)
+    steps:
+      - uses: actions/checkout@v4
+      - name: Run regression tests without root or 1C
+        run: python3 -m unittest discover -s tests -p 'test_review_regressions.py' -v

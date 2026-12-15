@@ -141,20 +141,24 @@ _error_log_write() {
 make_tar_archive() {
     local archive="$1" cdir="$2" target="$3" errlog="${4:-/dev/null}"
     if command -v pv >/dev/null 2>&1 && [[ -t 1 ]]; then
-        # Считаем размер для прогресс-бара. На больших каталогах du занимает
-        # секунды — для интерактива это приемлемо. В non-tty режиме pv не
-        # нужен (нет смысла в анимации).
         local total_kb
-        total_kb=$(du -sk "${cdir}/${target}" 2>/dev/null | awk '{print $1+0}')
+        total_kb=$(du -sk -- "${cdir}/${target}" 2>"$errlog" | awk '{print $1+0}') || return $?
+        [[ "$total_kb" =~ ^[0-9]+$ ]] || return 1
         local total_bytes=$(( total_kb * 1024 ))
         if (( total_bytes > 0 )); then
-            tar -cf - --ignore-failed-read -C "$cdir" "$target" 2>"$errlog" \
-              | pv -s "$total_bytes" \
-              | gzip > "$archive" 2>>"$errlog"
-            return ${PIPESTATUS[0]}
+            # pipefail is enabled at script startup. Preserve the status of
+            # the entire pipeline, including pv and gzip, not only tar.
+            if tar -cf - -C "$cdir" -- "$target" 2>"$errlog" \
+              | pv -s "$total_bytes" 2>>"$errlog" \
+              | gzip > "$archive" 2>>"$errlog"; then
+                return 0
+            else
+                return $?
+            fi
         fi
     fi
-    tar -czf "$archive" -C "$cdir" "$target" --ignore-failed-read 2>"$errlog"
+    # Missing/unreadable/changing input must not produce a successful backup.
+    tar -czf "$archive" -C "$cdir" -- "$target" 2>"$errlog"
 }
 
 # Универсальное Y/N подтверждение.
@@ -233,6 +237,7 @@ instance_list() {
 
 instance_exists() {
     local name="$1"
+    instance_name_valid "$name" || return 1
     [[ -f "${INSTANCES_DIR}/${name}.conf" ]]
 }
 
@@ -240,6 +245,10 @@ instance_exists() {
 # Заполняет INST_* и INST_NAME.
 instance_load() {
     local name="$1"
+    if ! instance_name_valid "$name"; then
+        log_error "Недопустимое имя инстанса: '${name}'"
+        return 1
+    fi
     local file="${INSTANCES_DIR}/${name}.conf"
     INST_NAME="$name"
     INST_VERSION=""
@@ -2508,7 +2517,10 @@ do_repo_rename() {
     if systemctl is-active --quiet "$unit" 2>/dev/null; then
         was_active=1
         log_step "Остановка ${unit}..."
-        systemctl stop "$unit" 2>/dev/null || true
+        if ! systemctl stop "$unit" 2>/dev/null; then
+            log_error "Не удалось остановить ${unit}; операция отменена"
+            return 1
+        fi
         sleep 1
     fi
 
@@ -2556,7 +2568,10 @@ do_repo_delete() {
     if systemctl is-active --quiet "$unit" 2>/dev/null; then
         was_active=1
         log_step "Остановка ${unit}..."
-        systemctl stop "$unit" 2>/dev/null || true
+        if ! systemctl stop "$unit" 2>/dev/null; then
+            log_error "Не удалось остановить ${unit}; операция отменена"
+            return 1
+        fi
         sleep 1
     fi
 
@@ -2601,12 +2616,16 @@ do_repo_backup() {
     if [[ $stop_service -eq 1 ]] && systemctl is-active --quiet "$unit" 2>/dev/null; then
         was_active=1
         log_step "Остановка ${unit}..."
-        systemctl stop "$unit" 2>/dev/null || true
+        if ! systemctl stop "$unit" 2>/dev/null; then
+            trap - INT TERM
+            log_error "Не удалось остановить ${unit}; операция отменена"
+            return 1
+        fi
         sleep 1
     fi
 
     log_step "Создание архива ${archive}..."
-    if ! tar -czf "$archive" -C "$INST_REPO_DIR" "$name" 2>/tmp/crserver-tar.log; then
+    if ! tar -czf "$archive" -C "$INST_REPO_DIR" -- "$name" 2>/tmp/crserver-tar.log; then
         log_error "tar завершился с ошибкой:"
         tail -5 /tmp/crserver-tar.log | sed 's/^/    /'
         rm -f /tmp/crserver-tar.log "$archive"
@@ -2783,7 +2802,10 @@ do_repo_restore() {
     if systemctl is-active --quiet "$unit" 2>/dev/null; then
         was_active=1
         log_step "Остановка ${unit}..."
-        systemctl stop "$unit" 2>/dev/null || true
+        if ! systemctl stop "$unit" 2>/dev/null; then
+            log_error "Не удалось остановить ${unit}; операция отменена"
+            return 1
+        fi
         sleep 1
     fi
 
@@ -3069,12 +3091,12 @@ validate_ip() {
     if [[ "$ip" == */* ]]; then
         addr="${ip%/*}"
         mask="${ip#*/}"
-        [[ "$mask" =~ ^[0-9]+$ ]] || return 1
+        [[ "$mask" =~ ^(0|[1-9][0-9]?)$ ]] || return 1
         (( mask >= 0 && mask <= 32 )) || return 1
     else
         addr="$ip"
     fi
-    [[ "$addr" =~ ^([0-9]+)\.([0-9]+)\.([0-9]+)\.([0-9]+)$ ]] || return 1
+    [[ "$addr" =~ ^([0-9]{1,3})\.([0-9]{1,3})\.([0-9]{1,3})\.([0-9]{1,3})$ ]] || return 1
     # Сохраняем октеты сразу после матча: BASH_REMATCH глобальный, и под
     # `set -u` индексы должны браться через ${...:-} (иначе unbound var).
     local o1="${BASH_REMATCH[1]:-}" o2="${BASH_REMATCH[2]:-}"
@@ -3542,8 +3564,8 @@ do_backup() {
 
     log_step "Создание бэкапа инстанса ${INST_NAME}..."
     if ! tar -czf "$backup_file" \
-            -C "$(dirname "$INST_REPO_DIR")" "$(basename "$INST_REPO_DIR")" \
-            --ignore-failed-read 2>/tmp/crserver-tar.log; then
+            -C "$(dirname "$INST_REPO_DIR")" -- "$(basename "$INST_REPO_DIR")" \
+            2>/tmp/crserver-tar.log; then
         log_error "Создание бэкапа не удалось:"
         tail -5 /tmp/crserver-tar.log | sed 's/^/    /'
         rm -f /tmp/crserver-tar.log "$backup_file"
@@ -3579,7 +3601,7 @@ do_restore() {
 
     local files=()
     local f
-    for f in "$BACKUP_DIR"/${INST_NAME}_*.tar.gz; do
+    for f in "$BACKUP_DIR"/${INST_NAME}_[0-9]*.tar.gz; do
         [[ -f "$f" ]] && files+=("$f")
     done
     if [[ ${#files[@]} -eq 0 ]]; then
@@ -3617,7 +3639,10 @@ do_restore() {
     if systemctl is-active --quiet "$unit" 2>/dev/null; then
         was_active=1
     fi
-    systemctl stop "$unit" 2>/dev/null || true
+    if ! systemctl stop "$unit" 2>/dev/null; then
+        log_error "Не удалось остановить ${unit}; операция отменена"
+        return 1
+    fi
 
     if ! tar -xzf "$selected" -C "$(dirname "$INST_REPO_DIR")" 2>/tmp/crserver-tar.log; then
         log_error "Ошибка распаковки:"
@@ -3695,8 +3720,8 @@ timestamp=\$(date +%Y%m%d_%H%M%S)
 archive="\${BACKUP_DIR}/\${INST}_\${timestamp}.tar.gz"
 log_file="\${BACKUP_DIR}/.last-backup-\${INST}.log"
 if ! tar -czf "\$archive" \\
-        -C "\$(dirname "\$REPO_DIR")" "\$(basename "\$REPO_DIR")" \\
-        --ignore-failed-read 2>"\$log_file"; then
+        -C "\$(dirname "\$REPO_DIR")" -- "\$(basename "\$REPO_DIR")" \\
+        2>"\$log_file"; then
     logger -t crserver-backup "FAILED \${INST} at \${timestamp}, see \${log_file}"
     rm -f "\$archive"
     exit 1
@@ -3760,7 +3785,7 @@ do_tools_menu() {
                 read -rp "  IP для проверки (Enter — localhost): " test_ip
                 test_ip="${test_ip:-127.0.0.1}"
                 echo ""
-                if timeout 3 bash -c "echo >/dev/tcp/${test_ip}/${INST_PORT}" 2>/dev/null; then
+                if timeout 3 bash -c 'exec 3<>"/dev/tcp/$1/$2"' bash "$test_ip" "$INST_PORT" 2>/dev/null; then
                     log_info "Порт ${INST_PORT} на ${test_ip} доступен"
                 else
                     log_error "Порт ${INST_PORT} на ${test_ip} недоступен"
