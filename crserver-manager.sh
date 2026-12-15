@@ -33,7 +33,7 @@ set -euo pipefail
 # --- Версия скрипта ---
 # При выпуске новой версии увеличить и закоммитить в репозиторий.
 # Используется для проверки обновлений (см. do_self_update).
-SCRIPT_VERSION="2.4.0"
+SCRIPT_VERSION="2.5.0"
 
 # --- Источник обновлений ---
 UPDATE_REPO="evengenius/1c-crserver-manager"
@@ -2499,16 +2499,24 @@ do_repo_rename() {
 }
 
 _do_repo_rename_locked() {
-    local repo_chosen=""
-    _select_repo_interactive || return
+    local repo_chosen="" new_name=""
+    if [[ -n "${1:-}" && -n "${2:-}" ]]; then
+        repo_chosen="$1"
+        new_name="$2"
+    else
+        _select_repo_interactive || return 1
+        echo ""
+        log_warn "Переименование разорвёт URL подключения у клиентов!"
+        echo "    Было:   tcp://...:${INST_PORT}/${repo_chosen}"
+        read -rp "  Новое имя: " new_name
+        new_name=$(_trim_ws "$new_name")
+    fi
     local old_name="$repo_chosen"
     local old_dir="${INST_REPO_DIR}/${old_name}"
-
-    echo ""
-    log_warn "Переименование разорвёт URL подключения у клиентов!"
-    echo "    Было:   tcp://...:${INST_PORT}/${old_name}"
-    read -rp "  Новое имя: " new_name
-    new_name=$(_trim_ws "$new_name")
+    if ! validate_repo_name "$old_name" || [[ ! -d "$old_dir" || -L "$old_dir" ]]; then
+        log_error "Недопустимый или отсутствующий каталог: ${old_dir}"
+        return 1
+    fi
     if ! validate_repo_name "$new_name"; then
         log_error "Недопустимое имя"
         return 1
@@ -2518,7 +2526,7 @@ _do_repo_rename_locked() {
         return
     fi
     local new_dir="${INST_REPO_DIR}/${new_name}"
-    if [[ -e "$new_dir" ]]; then
+    if [[ -e "$new_dir" || -L "$new_dir" ]]; then
         log_error "Уже существует"
         return 1
     fi
@@ -2544,8 +2552,10 @@ _do_repo_rename_locked() {
     fi
 
     if [[ $was_active -eq 1 ]]; then
-        systemctl start "$unit" 2>/dev/null || \
-            log_warn "Служба не стартовала — journalctl -u ${unit}"
+        if ! systemctl start "$unit" 2>/dev/null; then
+            log_error "Служба не стартовала — journalctl -u ${unit}"
+            return 1
+        fi
     fi
 
     local ip_addr
@@ -2559,10 +2569,22 @@ do_repo_delete() {
 }
 
 _do_repo_delete_locked() {
-    local repo_chosen=""
-    _select_repo_interactive || return
-    local name="$repo_chosen"
-    local dir="${INST_REPO_DIR}/${name}"
+    local repo_chosen="" force=0
+    if [[ -n "${1:-}" ]]; then
+        repo_chosen="$1"
+        if [[ "${2:-}" != "--force" ]]; then
+            log_error "Для CLI удаления необходимо явно указать --force"
+            return 1
+        fi
+        force=1
+    else
+        _select_repo_interactive || return 1
+    fi
+    local name="$repo_chosen" dir="${INST_REPO_DIR}/${repo_chosen}"
+    if ! validate_repo_name "$name" || [[ ! -d "$dir" || -L "$dir" ]]; then
+        log_error "Недопустимый или отсутствующий каталог: ${dir}"
+        return 1
+    fi
 
     echo ""
     echo "  Будет УДАЛЁН каталог:"
@@ -2571,11 +2593,13 @@ _do_repo_delete_locked() {
     echo ""
     log_warn "Это необратимо. Рекомендуется сначала сделать бэкап."
     echo ""
-    read -rp "  Введите имя хранилища '${name}' для подтверждения: " confirm
-    confirm=$(_trim_ws "$confirm")
-    if [[ "$confirm" != "$name" ]]; then
-        log_warn "Отменено (имя не совпало)"
-        return
+    if (( force == 0 )); then
+        read -rp "  Введите имя хранилища '${name}' для подтверждения: " confirm
+        confirm=$(_trim_ws "$confirm")
+        if [[ "$confirm" != "$name" ]]; then
+            log_warn "Отменено (имя не совпало)"
+            return
+        fi
     fi
 
     local unit="crserver@${INST_NAME}.service"
@@ -2600,8 +2624,10 @@ _do_repo_delete_locked() {
     log_info "Удалено: ${name}"
 
     if [[ $was_active -eq 1 ]]; then
-        systemctl start "$unit" 2>/dev/null || \
-            log_warn "Служба не стартовала — journalctl -u ${unit}"
+        if ! systemctl start "$unit" 2>/dev/null; then
+            log_error "Служба не стартовала — journalctl -u ${unit}"
+            return 1
+        fi
     fi
 }
 
@@ -2609,21 +2635,32 @@ do_repo_backup() {
     with_instance_lock _do_repo_backup_locked
 }
 
+# Shared by interactive menu and CLI. An active service is ALWAYS stopped.
+# This avoids silently producing inconsistent repository backups.
 _do_repo_backup_locked() {
     (
-    local repo_chosen=""
-    _select_repo_interactive || return 1
-    local name="$repo_chosen" src="${INST_REPO_DIR}/${repo_chosen}"
-    if [[ ! -d "$src" ]]; then
-        log_error "Каталог хранилища не найден: $src"
+    local repo_chosen="" name src unit="crserver@${INST_NAME}.service"
+    if [[ -n "${1:-}" ]]; then
+        repo_chosen="$1"
+    else
+        _select_repo_interactive || return 1
+    fi
+    name="$repo_chosen"
+    if ! validate_repo_name "$name"; then
+        log_error "Недопустимое имя хранилища: ${name}"
         return 1
     fi
+    src="${INST_REPO_DIR}/${name}"
+    if [[ ! -d "$src" || -L "$src" ]]; then
+        log_error "Каталог хранилища не найден или является ссылкой: $src"
+        return 1
+    fi
+    umask 077
     mkdir -p -- "$BACKUP_DIR" || return 1
-    local timestamp archive partial unit="crserver@${INST_NAME}.service"
-    local restart_needed=0
+    local timestamp archive partial="" restart_needed=0
     timestamp=$(date +%Y%m%d_%H%M%S)
     archive="${BACKUP_DIR}/${INST_NAME}_repo_${name}_${timestamp}.tar.gz"
-    if [[ -e "$archive" ]]; then
+    if [[ -e "$archive" || -L "$archive" ]]; then
         log_error "Бэкап уже существует, отказ от перезаписи: $archive"
         return 1
     fi
@@ -2633,10 +2670,10 @@ _do_repo_backup_locked() {
     _repo_backup_cleanup() {
         local result="$?"
         trap - EXIT INT TERM
-        [[ -e "$partial" ]] && rm -f -- "$partial"
+        [[ ! -e "$partial" ]] || rm -f -- "$partial" || result=1
         if (( restart_needed == 1 )); then
             if ! systemctl start "$unit" 2>/dev/null; then
-                log_error "Служба ${unit} не запустилась после бэкапа"
+                log_error "АВАРИЯ: служба ${unit} не запустилась после бэкапа"
                 result=1
             fi
         fi
@@ -2646,38 +2683,160 @@ _do_repo_backup_locked() {
     trap 'exit 130' INT
     trap 'exit 143' TERM
 
-    local stop_service=0 ans
-    echo ""
-    read -rp "  Остановить службу на время бэкапа (рекомендуется)? (Y/n): " ans
-    if [[ ! "$ans" =~ ^[Nn]$ ]]; then
-        stop_service=1
-    else
-        log_warn "Копия работающего хранилища может быть несогласованной"
-    fi
-    if (( stop_service == 1 )) && systemctl is-active --quiet "$unit" 2>/dev/null; then
+    if systemctl is-active --quiet "$unit" 2>/dev/null; then
         restart_needed=1
-        log_step "Остановка ${unit}..."
+        log_step "Остановка ${unit} для холодного бэкапа хранилища ${name}..."
         if ! systemctl stop "$unit" 2>/dev/null; then
             log_error "Не удалось остановить ${unit}; операция отменена"
             return 1
         fi
     fi
-    log_step "Создание архива ${archive}..."
     if ! tar -czf "$partial" -C "$INST_REPO_DIR" -- "$name" 2>"$error_file"; then
         log_error "tar завершился с ошибкой (см. ${error_file})"
         return 1
+    fi
+    if (( restart_needed == 1 )); then
+        if ! systemctl start "$unit" 2>/dev/null; then
+            log_error "Не удалось запустить ${unit} после архивирования"
+            return 1
+        fi
+        restart_needed=0
     fi
     if ! tar -tzf "$partial" >/dev/null 2>>"$error_file"; then
         log_error "Архив повреждён — удаляю временную копию"
         return 1
     fi
-    if [[ -e "$archive" ]] || ! mv -T -- "$partial" "$archive"; then
+    if ! ln -- "$partial" "$archive"; then
         log_error "Не удалось опубликовать новый архив: $archive"
         return 1
     fi
     local size
     size=$(du -sh -- "$archive" 2>/dev/null | awk '{print $1}')
     log_info "Бэкап создан: ${archive} [${size:-?}]"
+    )
+}
+
+# Restore one repository after full preflight and staging; both CLI and menu
+# must use this function to avoid security drift. Entire operation is called
+# under with_instance_lock. SIGKILL/power loss leave a recoverable rollback dir.
+restore_repository_archive() {
+    (
+        local archive="$1" orig_name="$2" target_name="$3"
+        local target="${INST_REPO_DIR}/${target_name}" staging="" rollback=""
+        local unit="crserver@${INST_NAME}.service"
+        local restart_needed=0 swapped=0 committed=0 preserve_staging=0 was_active=0
+        if ! validate_repo_name "$orig_name" || ! validate_repo_name "$target_name"; then
+            log_error "Некорректное имя хранилища в операции restore"
+            return 1
+        fi
+        if [[ ! -d "$INST_REPO_DIR" || -L "$INST_REPO_DIR" || -L "$target" ]]; then
+            log_error "Небезопасный путь для восстановления: $target"
+            return 1
+        fi
+        if [[ "$target_name" != "$orig_name" && -e "$target" ]]; then
+            log_error "Целевой каталог уже существует: $target"
+            return 1
+        fi
+        if [[ -e "$target" && ! -d "$target" ]]; then
+            log_error "Целевой путь занят не директорией: $target"
+            return 1
+        fi
+        if ! validate_restore_archive "$archive" "$orig_name" "$INST_REPO_DIR"; then
+            log_error "Архив не прошёл предварительную проверку"
+            return 1
+        fi
+        _repo_restore_cleanup() {
+            local result="$?"
+            trap - EXIT INT TERM
+            if (( committed == 0 )); then
+                if (( swapped == 1 )) && [[ -e "$target" || -L "$target" ]]; then
+                    if ! mv -T -- "$target" "${staging}/.failed-${target_name}"; then
+                        log_error "Не удалось сохранить неудачную копию ${target}"
+                        preserve_staging=1
+                        result=1
+                    fi
+                fi
+                if [[ -n "$rollback" && -d "$rollback/$target_name" && ! -e "$target" && ! -L "$target" ]]; then
+                    if mv -T -- "$rollback/$target_name" "$target"; then
+                        rmdir -- "$rollback" 2>/dev/null || true
+                        log_warn "Предыдущий вариант хранилища возвращён"
+                    else
+                        log_error "АВАРИЯ: восстановите вручную ${rollback}/${target_name} в ${target}"
+                        preserve_staging=1
+                        result=1
+                    fi
+                fi
+            fi
+            if (( restart_needed == 1 )); then
+                if ! systemctl start "$unit" 2>/dev/null; then
+                    log_error "АВАРИЯ: не удалось запустить ${unit} после restore"
+                    result=1
+                fi
+            fi
+            if [[ -n "$staging" && -d "$staging" && "$preserve_staging" -eq 0 ]]; then
+                rm -rf -- "$staging" || result=1
+            fi
+            exit "$result"
+        }
+        trap '_repo_restore_cleanup' EXIT
+        trap 'exit 130' INT
+        trap 'exit 143' TERM
+
+        staging=$(mktemp -d -- "${INST_REPO_DIR}/.restore-staging.XXXXXX") || return 1
+        if ! tar -xzf "$archive" -C "$staging" --no-same-owner --no-same-permissions \
+                2>"${staging}/.tar-errors"; then
+            log_error "Ошибка распаковки архива (см. ${staging}/.tar-errors)"
+            return 1
+        fi
+        local extracted="${staging}/${orig_name}"
+        if [[ ! -d "$extracted" || -L "$extracted" ]]; then
+            log_error "После распаковки отсутствует допустимый каталог: $extracted"
+            return 1
+        fi
+        detect_1c_user
+        if [[ -n "${SVC_USER:-}" && -n "${SVC_GROUP:-}" ]]; then
+            if ! chown -R "${SVC_USER}:${SVC_GROUP}" "$extracted"; then
+                log_error "Не удалось назначить владельца: $extracted"
+                return 1
+            fi
+        fi
+        if systemctl is-active --quiet "$unit" 2>/dev/null; then
+            was_active=1
+            restart_needed=1
+            if ! systemctl stop "$unit" 2>/dev/null; then
+                log_error "Не удалось остановить ${unit}; данные не изменены"
+                return 1
+            fi
+        fi
+        if [[ -e "$target" ]]; then
+            rollback=$(mktemp -d -- "${INST_REPO_DIR}/.${target_name}.pre-restore.XXXXXX") || return 1
+            if ! mv -T -- "$target" "$rollback/$target_name"; then
+                log_error "Не удалось сохранить старое хранилище"
+                return 1
+            fi
+        fi
+        if ! mv -T -- "$extracted" "$target"; then
+            log_error "Не удалось переместить восстановленные данные"
+            return 1
+        fi
+        swapped=1
+        if (( was_active == 1 )); then
+            if ! systemctl start "$unit" 2>/dev/null; then
+                log_error "Служба не запустилась с новыми данными — откат"
+                if ! systemctl stop "$unit" 2>/dev/null; then
+                    log_error "Не удалось остановить службу для отката. Резервный каталог: $rollback"
+                    committed=1
+                    restart_needed=0
+                fi
+                return 1
+            fi
+            restart_needed=0
+        fi
+        committed=1
+        log_info "Восстановлено хранилище ${target_name}"
+        if [[ -n "$rollback" ]]; then
+            log_warn "Прежнее дерево: ${rollback}/${target_name} (не удалять до проверки)"
+        fi
     )
 }
 
@@ -2827,124 +2986,7 @@ _do_repo_restore_locked() {
         fi
     fi
 
-    local unit="crserver@${INST_NAME}.service"
-    local was_active=0
-    if systemctl is-active --quiet "$unit" 2>/dev/null; then
-        was_active=1
-        log_step "Остановка ${unit}..."
-        if ! systemctl stop "$unit" 2>/dev/null; then
-            log_error "Не удалось остановить ${unit}; операция отменена"
-            return 1
-        fi
-        sleep 1
-    fi
-
-    # Алгоритм:
-    # 1. Распаковываем во ВРЕМЕННЫЙ staging-каталог (он же на той же ФС,
-    #    что REPO_DIR, поэтому mv будет атомарным).
-    # 2. Если заменяем существующее — отодвигаем старое в .pre-restore.
-    # 3. mv staging/orig_name → target.
-    # 4. Удаляем staging-каталог.
-    # Это безопаснее, чем распаковка в REPO_DIR с риском перезаписи живых
-    # данных, и работает одинаково для replace и rename-сценариев.
-    local staging
-    staging=$(mktemp -d "${INST_REPO_DIR}/.restore-staging.XXXXXX") || {
-        log_error "Не удалось создать временный каталог в ${INST_REPO_DIR}"
-        if [[ $was_active -eq 1 ]]; then
-            systemctl start "$unit" 2>/dev/null || true
-        fi
-        return 1
-    }
-
-    log_step "Распаковка архива в ${staging}..."
-    if ! tar -xzf "$archive" -C "$staging" --no-same-owner --no-same-permissions 2>"$staging/.tar-errors"; then
-        log_error "Ошибка распаковки:"
-        tail -5 "$staging/.tar-errors" | sed 's/^/    /'
-        rm -rf "$staging" 2>/dev/null || true
-        if [[ $was_active -eq 1 ]]; then
-            systemctl start "$unit" 2>/dev/null || true
-        fi
-        return 1
-    fi
-
-    # Проверим, что в staging действительно появилась директория с
-    # ожидаемым именем. Если её нет — что-то не так с архивом.
-    local extracted="${staging}/${orig_name}"
-    if [[ ! -d "$extracted" || -L "$extracted" ]]; then
-        log_error "После распаковки '${extracted}' не является директорией"
-        rm -rf "$staging" 2>/dev/null || true
-        if [[ $was_active -eq 1 ]]; then
-            systemctl start "$unit" 2>/dev/null || true
-        fi
-        return 1
-    fi
-
-    # Если заменяем существующее target — отодвигаем в .pre-restore.
-    local rollback_dir=""
-    if [[ -e "$target" ]]; then
-        rollback_dir="${target}.pre-restore.$(date +%s)"
-        if ! mv "$target" "$rollback_dir"; then
-            log_error "Не удалось переименовать существующий ${target} в .pre-restore"
-            rm -rf "$staging" 2>/dev/null || true
-            if [[ $was_active -eq 1 ]]; then
-                systemctl start "$unit" 2>/dev/null || true
-            fi
-            return 1
-        fi
-    fi
-
-    # Перемещаем из staging в target. На той же ФС mv — атомарный rename.
-    if ! mv "$extracted" "$target"; then
-        log_error "Не удалось переместить ${extracted} → ${target}"
-        rm -rf "$staging" 2>/dev/null || true
-        # Если откатывали существующее — возвращаем
-        if [[ -n "$rollback_dir" && ! -e "$target" ]]; then
-            mv "$rollback_dir" "$target" 2>/dev/null || true
-        fi
-        if [[ $was_active -eq 1 ]]; then
-            systemctl start "$unit" 2>/dev/null || true
-        fi
-        return 1
-    fi
-
-    # Чистим staging (там может остаться, например, лишний content если
-    # архив содержал ещё что-то на верхнем уровне — мы это игнорируем).
-    rm -rf "$staging" 2>/dev/null || true
-
-    # Post-condition
-    if [[ ! -d "$target" ]]; then
-        log_error "Post-condition fail: '${target}' не директория после restore"
-        # Пробуем откатить существующее
-        if [[ -n "$rollback_dir" ]]; then
-            rm -f "$target" 2>/dev/null || true
-            mv "$rollback_dir" "$target" 2>/dev/null || true
-        fi
-        if [[ $was_active -eq 1 ]]; then
-            systemctl start "$unit" 2>/dev/null || true
-        fi
-        return 1
-    fi
-
-    detect_1c_user
-    if [[ -n "${SVC_USER:-}" && -n "${SVC_GROUP:-}" ]]; then
-        chown -R "${SVC_USER}:${SVC_GROUP}" "$target"
-    fi
-
-    local ip_addr
-    ip_addr=$(get_primary_ip)
-    log_info "Восстановлено: ${target_name}"
-    echo "    Путь:    ${target}"
-    echo "    Адрес:   tcp://${ip_addr}:${INST_PORT}/${target_name}"
-    if [[ -n "$rollback_dir" ]]; then
-        echo "    Прежний вариант: ${rollback_dir}"
-        echo "    Удалить вручную если откат не понадобится:"
-        echo "      sudo rm -rf '${rollback_dir}'"
-    fi
-
-    if [[ $was_active -eq 1 ]]; then
-        systemctl start "$unit" 2>/dev/null || \
-            log_warn "Служба не стартовала — journalctl -u ${unit}"
-    fi
+    restore_repository_archive "$archive" "$orig_name" "$target_name"
 }
 
 do_repo_check() {
@@ -3471,6 +3513,7 @@ do_backup_menu() {
         echo "  5) Оставить только последние N бэкапов"
         echo "  6) Удалить бэкап по номеру"
         echo "  7) Проверить целостность архива (verify)"
+        echo "  8) Диагностика аварийного восстановления"
         echo ""
         echo "  0) ← Назад"
         echo ""
@@ -3540,6 +3583,7 @@ do_backup_menu() {
                     fi
                 fi
                 ;;
+            8) recovery_status || true; read -rp "  Нажмите Enter..." _ ;;
             0) return ;;
             *) log_warn "Неверный выбор" ;;
         esac
@@ -3779,6 +3823,154 @@ restore_full_archive() {
     )
 }
 
+# Locate full-instance rollback directories created by restore_full_archive.
+# Read-only detection is safe while a service is running. Recovery mutation is
+# always protected by with_instance_lock and never overwrites an existing path.
+recovery_scan() {
+    local target parent top candidate
+    RECOVERY_CANDIDATES=()
+    if [[ "${INST_REPO_DIR:-}" != /* || -L "$INST_REPO_DIR" ]]; then
+        log_error "Некорректный путь хранилища: ${INST_REPO_DIR:-}"
+        return 1
+    fi
+    target=$(realpath -m -- "$INST_REPO_DIR") || return 1
+    case "$target" in
+        /|/etc|/var|/usr|/opt|/home|/root|/run|/boot|/dev|/proc|/sys|/tmp|/bin|/sbin|/lib|/lib64|/mnt|/media|/srv)
+            log_error "Недопустимый путь восстановления: $target"
+            return 1 ;;
+    esac
+    parent=$(dirname -- "$target")
+    top=$(basename -- "$target")
+    if [[ ! -d "$parent" || -L "$parent" ]]; then
+        log_error "Родительский каталог отсутствует или является ссылкой: $parent"
+        return 1
+    fi
+    RECOVERY_TARGET="$target"
+    while IFS= read -r -d '' candidate; do
+        if [[ -d "$candidate/$top" && ! -L "$candidate/$top" ]]; then
+            RECOVERY_CANDIDATES+=("$candidate/$top")
+        fi
+    done < <(find "$parent" -mindepth 1 -maxdepth 1 -type d \
+        -name ".${top}.pre-restore.*" -print0 | sort -z)
+}
+
+recovery_status() {
+    recovery_scan || return 1
+    printf 'Инстанс: %s\nРабочий каталог: %s\n' "$INST_NAME" "$RECOVERY_TARGET"
+    local candidate
+    if [[ -d "$RECOVERY_TARGET" && ! -L "$RECOVERY_TARGET" ]]; then
+        printf 'Текущие данные: каталог существует\n'
+    else
+        printf 'ВНИМАНИЕ: рабочий каталог отсутствует или не является обычной директорией\n'
+    fi
+    printf 'Найдено резервных каталогов после restore: %d\n' "${#RECOVERY_CANDIDATES[@]}"
+    for candidate in "${RECOVERY_CANDIDATES[@]}"; do
+        printf '  %s\n' "$candidate"
+    done
+    if [[ ! -d "$RECOVERY_TARGET" || -L "$RECOVERY_TARGET" ]]; then
+        printf 'Для возврата единственной сохранённой копии: crserver -i %s recovery restore-missing\n' "$INST_NAME"
+        return 2
+    fi
+    return 0
+}
+
+recovery_restore_missing() {
+    recovery_scan || return 1
+    if [[ -e "$RECOVERY_TARGET" || -L "$RECOVERY_TARGET" ]]; then
+        log_error "Рабочий путь уже существует. Автоматический откат не будет его перезаписывать"
+        return 1
+    fi
+    if (( ${#RECOVERY_CANDIDATES[@]} != 1 )); then
+        log_error "Нужно ровно одно сохранённое дерево; найдено: ${#RECOVERY_CANDIDATES[@]}"
+        return 1
+    fi
+    local unit="crserver@${INST_NAME}.service" old="${RECOVERY_CANDIDATES[0]}"
+    if systemctl is-active --quiet "$unit" 2>/dev/null; then
+        log_error "Служба ${unit} активна — сначала остановите её"
+        return 1
+    fi
+    if ! mv -T -- "$old" "$RECOVERY_TARGET"; then
+        log_error "Не удалось вернуть ${old} в ${RECOVERY_TARGET}"
+        return 1
+    fi
+    rmdir -- "$(dirname -- "$old")" 2>/dev/null || true
+    log_info "Возвращено дерево из ${old} в ${RECOVERY_TARGET}"
+    log_warn "Служба НЕ запущена автоматически. Проверьте данные и запустите ${unit} вручную"
+}
+
+# Inspect and recover interrupted restore of a SINGLE repository. This
+# recognizes v2.5.0's .<repo>.pre-restore.* directories only. Older backups
+# with <repo>.pre-restore.<timestamp> remain available for manual recovery.
+recovery_repo_scan() {
+    local name="${1:-}" dir candidate
+    RECOVERY_REPO_CANDIDATES=()
+    if ! validate_repo_name "$name"; then
+        log_error "Укажите допустимое имя хранилища"
+        return 1
+    fi
+    if [[ ! -d "${INST_REPO_DIR:-}" || -L "$INST_REPO_DIR" ]]; then
+        log_error "Родительский каталог хранилищ недоступен или является ссылкой"
+        return 1
+    fi
+    dir=$(realpath -e -- "$INST_REPO_DIR") || return 1
+    case "$dir" in
+        /|/etc|/var|/usr|/opt|/home|/root|/run|/boot|/dev|/proc|/sys|/tmp|/bin|/sbin|/lib|/lib64|/mnt|/media|/srv)
+            log_error "Недопустимый каталог хранилищ для восстановления: $dir"
+            return 1 ;;
+    esac
+    RECOVERY_REPO_TARGET="${dir}/${name}"
+    while IFS= read -r -d '' candidate; do
+        if [[ -d "$candidate/$name" && ! -L "$candidate/$name" ]]; then
+            RECOVERY_REPO_CANDIDATES+=("$candidate/$name")
+        fi
+    done < <(find "$dir" -mindepth 1 -maxdepth 1 -type d \
+        -name ".${name}.pre-restore.*" -print0 | sort -z)
+}
+
+recovery_repo_status() {
+    local name="${1:-}" candidate
+    recovery_repo_scan "$name" || return 1
+    printf 'Хранилище: %s\nРабочий каталог: %s\n' "$name" "$RECOVERY_REPO_TARGET"
+    if [[ -d "$RECOVERY_REPO_TARGET" && ! -L "$RECOVERY_REPO_TARGET" ]]; then
+        printf 'Текущие данные: каталог существует\n'
+    else
+        printf 'ВНИМАНИЕ: рабочий каталог отсутствует\n'
+    fi
+    printf 'Найдено резервных каталогов: %d\n' "${#RECOVERY_REPO_CANDIDATES[@]}"
+    for candidate in "${RECOVERY_REPO_CANDIDATES[@]}"; do
+        printf '  %s\n' "$candidate"
+    done
+    if [[ ! -d "$RECOVERY_REPO_TARGET" || -L "$RECOVERY_REPO_TARGET" ]]; then
+        printf 'Если сохранена ровно одна копия, используйте: crserver -i %s recovery repo-restore-missing %s\n' "$INST_NAME" "$name"
+        return 2
+    fi
+}
+
+recovery_repo_restore_missing() {
+    local name="${1:-}" unit="crserver@${INST_NAME}.service"
+    recovery_repo_scan "$name" || return 1
+    if [[ -e "$RECOVERY_REPO_TARGET" || -L "$RECOVERY_REPO_TARGET" ]]; then
+        log_error "Рабочий каталог существует. Автоматический откат не будет его заменять"
+        return 1
+    fi
+    if (( ${#RECOVERY_REPO_CANDIDATES[@]} != 1 )); then
+        log_error "Для восстановления нужна ровно одна сохранённая копия; найдено: ${#RECOVERY_REPO_CANDIDATES[@]}"
+        return 1
+    fi
+    if systemctl is-active --quiet "$unit" 2>/dev/null; then
+        log_error "Служба активна — сначала остановите ${unit}"
+        return 1
+    fi
+    local old="${RECOVERY_REPO_CANDIDATES[0]}"
+    if ! mv -T -- "$old" "$RECOVERY_REPO_TARGET"; then
+        log_error "Не удалось вернуть ${old} в ${RECOVERY_REPO_TARGET}"
+        return 1
+    fi
+    rmdir -- "$(dirname -- "$old")" 2>/dev/null || true
+    log_info "Возвращено дерево из ${old} в ${RECOVERY_REPO_TARGET}"
+    log_warn "Служба НЕ запущена. Проверьте содержимое и запустите ${unit} вручную"
+}
+
 # Удалить все бэкапы инстанса, кроме последних N (по mtime).
 #   $1 — имя инстанса, $2 — N (>=1)
 backup_rotate_keep_last() {
@@ -3809,49 +4001,81 @@ do_backup() {
     with_instance_lock _do_backup_locked
 }
 
+# Full instance backups are COLD by default. A tar of a running crserver is
+# NOT a consistent application backup. Hold the per-instance lock for the
+# entire transaction, including stop/start and publication.
 _do_backup_locked() {
+    (
+    local unit="crserver@${INST_NAME}.service"
+    local timestamp backup_file partial="" log_file restart_needed=0
     if [[ -z "${INST_NAME:-}" || ! -d "${INST_REPO_DIR:-}" ]]; then
         log_error "Не задан инстанс или отсутствует каталог хранилищ"
         return 1
     fi
+    umask 077
     mkdir -p -- "$BACKUP_DIR" || return 1
-    local timestamp backup_file partial log_file
     timestamp=$(date +%Y%m%d_%H%M%S)
     backup_file="${BACKUP_DIR}/${INST_NAME}_${timestamp}.tar.gz"
     log_file="${BACKUP_DIR}/.last-backup-${INST_NAME}.log"
-    if [[ -e "$backup_file" ]]; then
+    if [[ -e "$backup_file" || -L "$backup_file" ]]; then
         log_error "Бэкап с таким именем уже существует — не перезаписываю: $backup_file"
         return 1
     fi
     partial=$(mktemp -- "${BACKUP_DIR}/.${INST_NAME}_backup.XXXXXX") || return 1
-    # A partial archive is never visible to restore/rotation. Preserve an
-    # existing complete backup even if a signal arrives during this attempt.
-    trap 'rm -f -- "$partial"; trap - INT TERM; exit 130' INT TERM
-    log_step "Создание бэкапа инстанса ${INST_NAME}..."
+
+    _full_backup_cleanup() {
+        local result="$?"
+        trap - EXIT INT TERM
+        [[ ! -e "$partial" ]] || rm -f -- "$partial" || result=1
+        if (( restart_needed == 1 )); then
+            if ! systemctl start "$unit" 2>/dev/null; then
+                log_error "АВАРИЯ: не удалось запустить ${unit} после бэкапа (проверьте journalctl)"
+                result=1
+            fi
+        fi
+        exit "$result"
+    }
+    trap '_full_backup_cleanup' EXIT
+    trap 'exit 130' INT
+    trap 'exit 143' TERM
+
+    if systemctl is-active --quiet "$unit" 2>/dev/null; then
+        restart_needed=1
+        log_step "Остановка ${unit} на время создания согласованной копии..."
+        if ! systemctl stop "$unit" 2>/dev/null; then
+            log_error "Не удалось остановить ${unit}; архив не создан"
+            return 1
+        fi
+    fi
+    log_step "Создание холодного бэкапа инстанса ${INST_NAME}..."
     if ! tar -czf "$partial" -C "$(dirname -- "$INST_REPO_DIR")" -- \
             "$(basename -- "$INST_REPO_DIR")" 2>"$log_file"; then
         log_error "Создание бэкапа не удалось (подробности в $log_file)"
-        rm -f -- "$partial"
-        trap - INT TERM
         return 1
+    fi
+    # Resume service immediately after tar; verification/publishing do not read
+    # the live repository and should not extend the maintenance window.
+    if (( restart_needed == 1 )); then
+        if ! systemctl start "$unit" 2>/dev/null; then
+            log_error "Не удалось запустить ${unit} после архивирования"
+            return 1
+        fi
+        restart_needed=0
     fi
     if ! tar -tzf "$partial" >/dev/null 2>>"$log_file"; then
         log_error "Архив повреждён — удаляю временную копию"
-        rm -f -- "$partial"
-        trap - INT TERM
         return 1
     fi
-    if [[ -e "$backup_file" ]] || ! mv -T -- "$partial" "$backup_file"; then
-        log_error "Не удалось опубликовать бэкап, возможно имя уже занято: $backup_file"
-        rm -f -- "$partial"
-        trap - INT TERM
+    # Atomic no-clobber publication: mktemp and destination are on the same
+    # filesystem, so link(2) fails with EEXIST even under a race.
+    if ! ln -- "$partial" "$backup_file"; then
+        log_error "Не удалось опубликовать бэкап (возможно имя занято): $backup_file"
         return 1
     fi
-    trap - INT TERM
     local size
     size=$(du -sh -- "$backup_file" 2>/dev/null | awk '{print $1}')
     log_info "Бэкап создан: ${backup_file} [${size:-?}]"
-    return 0
+    )
 }
 
 do_restore() {
@@ -3967,23 +4191,53 @@ if [[ -e "\$archive" ]]; then
     exit 1
 fi
 partial=\$(mktemp -- "\$BACKUP_DIR/.\${INST}_backup.XXXXXX")
-trap 'rm -f -- "\$partial"' EXIT
+unit="crserver@\${INST}.service"
+restart_needed=0
+backup_cleanup() {
+    rc=\$?
+    trap - EXIT INT TERM
+    [[ ! -e "\$partial" ]] || rm -f -- "\$partial" || rc=1
+    if (( restart_needed == 1 )); then
+        if ! systemctl start "\$unit"; then
+            logger -t crserver-backup "CRITICAL \${INST}: cannot restart \$unit after backup"
+            rc=1
+        fi
+    fi
+    exit "\$rc"
+  }
+trap backup_cleanup EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
+# Cold backup: the service must not write while tar reads its files.
+if systemctl is-active --quiet "\$unit"; then
+    restart_needed=1
+    if ! systemctl stop "\$unit"; then
+        logger -t crserver-backup "FAILED \${INST}: cannot stop \$unit, archive not created"
+        exit 1
+    fi
+fi
 if ! tar -czf "\$partial" \\
         -C "\$(dirname "\$REPO_DIR")" -- "\$(basename "\$REPO_DIR")" \\
         2>"\$log_file"; then
     logger -t crserver-backup "FAILED \${INST} at \${timestamp}, see \${log_file}"
     exit 1
 fi
+if (( restart_needed == 1 )); then
+    if ! systemctl start "\$unit"; then
+        logger -t crserver-backup "CRITICAL \${INST}: cannot restart \$unit after tar"
+        exit 1
+    fi
+    restart_needed=0
+fi
 if ! tar -tzf "\$partial" >/dev/null 2>>"\$log_file"; then
     logger -t crserver-backup "CORRUPT \${INST} at \${timestamp}, see \${log_file}"
     exit 1
 fi
-if [[ -e "\$archive" ]] || ! mv -T -- "\$partial" "\$archive"; then
+if ! ln -- "\$partial" "\$archive"; then
     logger -t crserver-backup "FAILED \${INST}: cannot publish \${archive}"
     exit 1
 fi
+rm -f -- "\$partial"
 trap - EXIT INT TERM
 # Ротация: либо по возрасту (KEEP_DAYS>0), либо по числу копий (KEEP_LAST>0).
 if [[ "\$KEEP_DAYS" -gt 0 ]]; then
@@ -3999,7 +4253,7 @@ EOFCRON
 
     chmod +x "$cron_script"
     local cron_line="0 3 * * * ${cron_script}"
-    (crontab -l 2>/dev/null | grep -F -v "$cron_script"; echo "$cron_line") | crontab -
+    (crontab -l 2>/dev/null | grep -F -v "$cron_script" || true; echo "$cron_line") | crontab -
 
     if (( keep_last > 0 )); then
         log_info "Автобэкап ${INST_NAME}: ежедневно в 03:00, хранение последних ${keep_last} копий"
@@ -4706,7 +4960,11 @@ do_help() {
     echo "    sudo ./crserver-manager.sh start|stop|restart      управление службой"
     echo "    sudo ./crserver-manager.sh status                  статус"
     echo "    sudo ./crserver-manager.sh logs                    логи (последние 50)"
-    echo "    sudo ./crserver-manager.sh backup                  создать бэкап"
+    echo "    sudo ./crserver-manager.sh backup                  холодный бэкап (останавливает службу)"
+    echo "    sudo ./crserver-manager.sh recovery status         диагностика аварийного restore"
+    echo "    sudo ./crserver-manager.sh recovery restore-missing вернуть данные при отсутствии рабочего каталога"
+    echo "    sudo ./crserver-manager.sh recovery repo-status <имя> проверить отдельное хранилище"
+    echo "    sudo ./crserver-manager.sh recovery repo-restore-missing <имя> вернуть отсутствующее хранилище"
     echo "    sudo ./crserver-manager.sh diagnose                диагностика"
     echo "    sudo ./crserver-manager.sh healthcheck             одностроковый OK/FAIL для мониторинга"
     echo "    sudo ./crserver-manager.sh verify <архив>          проверить целостность tar-архива"
@@ -4730,9 +4988,9 @@ do_help() {
     echo "    sudo ./crserver-manager.sh repo list"
     echo "    sudo ./crserver-manager.sh repo info <имя>"
     echo "    sudo ./crserver-manager.sh repo create <имя>"
-    echo "    sudo ./crserver-manager.sh repo delete <имя>"
+    echo "    sudo ./crserver-manager.sh repo delete <имя> --force"
     echo "    sudo ./crserver-manager.sh repo rename <старое> <новое>"
-    echo "    sudo ./crserver-manager.sh repo backup <имя>"
+    echo "    sudo ./crserver-manager.sh repo backup <имя>       холодная копия отдельного хранилища"
     echo "    sudo ./crserver-manager.sh repo restore <архив|имя> [--as <new>] [--force]"
     echo "    sudo ./crserver-manager.sh repo adopt <путь> [--as <имя>] [--move|--copy] [--force]"
     echo "                                                       подключить существующий каталог как хранилище"
@@ -5088,7 +5346,21 @@ cli_run_on_instance() {
             journalctl -u "$unit" -n 50 --no-pager
             ;;
         backup)
+            if (( $# > 0 )); then
+                log_error "Использование: $0 [-i name] backup (всегда с остановкой работающей службы)"
+                return 1
+            fi
             do_backup
+            ;;
+        recovery)
+            local recovery_action="${1:-status}"
+            case "$recovery_action" in
+                status) recovery_status ;;
+                restore-missing) with_instance_lock recovery_restore_missing ;;
+                repo-status) recovery_repo_status "${2:-}" ;;
+                repo-restore-missing) with_instance_lock recovery_repo_restore_missing "${2:-}" ;;
+                *) log_error "Использование: $0 [-i name] recovery {status|restore-missing|repo-status <имя>|repo-restore-missing <имя>}"; return 1 ;;
+            esac
             ;;
         diagnose)
             do_diagnose
@@ -5147,107 +5419,26 @@ cli_run_on_instance() {
                     log_info "Создано: $d"
                     ;;
                 delete)
-                    if [[ -z "${1:-}" ]]; then
-                        log_error "Использование: $0 [-i name] repo delete <имя>"
+                    if [[ -z "${1:-}" ]] || ! validate_repo_name "$1" || [[ "${2:-}" != "--force" ]]; then
+                        log_error "Использование: $0 [-i name] repo delete <имя> --force"
                         return 1
                     fi
-                    if ! validate_repo_name "$1"; then
-                        log_error "Недопустимое имя"
-                        return 1
-                    fi
-                    local d="${INST_REPO_DIR}/$1"
-                    if [[ ! -d "$d" ]]; then
-                        log_error "Не найдено: $d"
-                        return 1
-                    fi
-                    local was_active=0 rm_rc=0
-                    if systemctl is-active --quiet "$unit" 2>/dev/null; then
-                        was_active=1
-                        systemctl stop "$unit" 2>/dev/null || true
-                        sleep 1
-                    fi
-                    rm -rf "$d" || rm_rc=$?
-                    if [[ $was_active -eq 1 ]]; then
-                        systemctl start "$unit" 2>/dev/null || \
-                            log_warn "Служба не стартовала — journalctl -u ${unit}"
-                    fi
-                    if [[ $rm_rc -ne 0 ]]; then
-                        log_error "rm -rf завершился с ошибкой (код ${rm_rc})"
-                        return 1
-                    fi
-                    log_info "Удалено: $1"
+                    with_instance_lock _do_repo_delete_locked "$1" --force
                     ;;
                 backup)
-                    if [[ -z "${1:-}" ]]; then
+                    if [[ -z "${1:-}" ]] || ! validate_repo_name "$1"; then
                         log_error "Использование: $0 [-i name] repo backup <имя>"
                         return 1
                     fi
-                    if ! validate_repo_name "$1"; then
-                        log_error "Недопустимое имя"
-                        return 1
-                    fi
-                    local d="${INST_REPO_DIR}/$1"
-                    if [[ ! -d "$d" ]]; then
-                        log_error "Не найдено: $d"
-                        return 1
-                    fi
-                    mkdir -p "$BACKUP_DIR"
-                    local ts a
-                    ts=$(date +%Y%m%d_%H%M%S)
-                    a="${BACKUP_DIR}/${INST_NAME}_repo_${1}_${ts}.tar.gz"
-                    trap 'rm -f "$a"; trap - INT TERM; exit 130' INT TERM
-                    if ! tar -czf "$a" -C "$INST_REPO_DIR" "$1" 2>/dev/null; then
-                        log_error "tar не удался"
-                        rm -f "$a"
-                        trap - INT TERM
-                        return 1
-                    fi
-                    if ! tar -tzf "$a" >/dev/null 2>&1; then
-                        log_error "Архив повреждён (verify не прошёл)"
-                        rm -f "$a"
-                        trap - INT TERM
-                        return 1
-                    fi
-                    trap - INT TERM
-                    log_info "Бэкап: $a"
+                    with_instance_lock _do_repo_backup_locked "$1"
                     ;;
                 rename)
-                    if [[ -z "${1:-}" || -z "${2:-}" ]]; then
+                    if [[ -z "${1:-}" || -z "${2:-}" ]] || \
+                            ! validate_repo_name "$1" || ! validate_repo_name "$2"; then
                         log_error "Использование: $0 [-i name] repo rename <старое> <новое>"
                         return 1
                     fi
-                    if ! validate_repo_name "$1" || ! validate_repo_name "$2"; then
-                        log_error "Недопустимое имя"
-                        return 1
-                    fi
-                    local old_dir="${INST_REPO_DIR}/$1"
-                    local new_dir="${INST_REPO_DIR}/$2"
-                    if [[ ! -d "$old_dir" ]]; then
-                        log_error "Не найдено: $old_dir"
-                        return 1
-                    fi
-                    if [[ -e "$new_dir" ]]; then
-                        log_error "Уже существует: $new_dir"
-                        return 1
-                    fi
-                    local was_active=0
-                    if systemctl is-active --quiet "$unit" 2>/dev/null; then
-                        was_active=1
-                        systemctl stop "$unit" 2>/dev/null || true
-                        sleep 1
-                    fi
-                    if ! mv "$old_dir" "$new_dir"; then
-                        log_error "mv не удался"
-                        if [[ $was_active -eq 1 ]]; then
-                            systemctl start "$unit" 2>/dev/null || true
-                        fi
-                        return 1
-                    fi
-                    if [[ $was_active -eq 1 ]]; then
-                        systemctl start "$unit" 2>/dev/null || \
-                            log_warn "Служба не стартовала — journalctl -u ${unit}"
-                    fi
-                    log_info "Переименовано: $1 → $2"
+                    with_instance_lock _do_repo_rename_locked "$1" "$2"
                     ;;
                 info)
                     if [[ -z "${1:-}" ]]; then
@@ -5280,167 +5471,63 @@ cli_run_on_instance() {
                     fi
                     ;;
                 restore)
-                    # Использование:
-                    #   repo restore <архив.tar.gz | имя_хранилища> [--as <new>] [--force]
-                    # --as <new>    — восстановить под другим именем (как новое хранилище)
-                    # --force       — не запрашивать подтверждение замены
-                    if [[ -z "${1:-}" ]]; then
-                        log_error "Использование: $0 [-i name] repo restore <архив.tar.gz | имя_хранилища> [--as <new>] [--force]"
+                    # repo restore <archive.tar.gz | repo_name> [--as new] [--force]
+                    local src="${1:-}" newname="" force=0 archive="" orig_name=""
+                    if [[ -z "$src" ]]; then
+                        log_error "Использование: $0 [-i name] repo restore <архив|хранилище> [--as <новое>] [--force]"
                         return 1
                     fi
-                    local _src="$1"; shift || true
-                    local _as="" _force=0
-                    while [[ $# -gt 0 ]]; do
+                    shift || true
+                    while (( $# > 0 )); do
                         case "$1" in
-                            --as) _as="${2:-}"; shift 2 ;;
-                            --force) _force=1; shift ;;
+                            --as)
+                                if (( $# < 2 )); then log_error "Необходимо имя после --as"; return 1; fi
+                                newname="$2"; shift 2 ;;
+                            --force) force=1; shift ;;
                             *) log_error "Неизвестный аргумент: $1"; return 1 ;;
                         esac
                     done
-
-                    local archive=""
-                    if [[ -f "$_src" ]]; then
-                        archive="$_src"
+                    if [[ -f "$src" ]]; then
+                        archive="$src"
+                    elif validate_repo_name "$src"; then
+                        local matches=()
+                        local a
+                        for a in "$BACKUP_DIR"/${INST_NAME}_repo_${src}_*.tar.gz; do
+                            [[ -f "$a" ]] && matches+=("$a")
+                        done
+                        if (( ${#matches[@]} == 0 )); then
+                            log_error "Бэкап хранилища ${src} не найден"
+                            return 1
+                        fi
+                        # Most recently timestamped archive of this repository.
+                        archive=$(printf '%s\n' "${matches[@]}" | sort -r | head -1)
                     else
-                        if ! validate_repo_name "$_src"; then
-                            log_error "Недопустимое имя или файл не найден: $_src"
-                            return 1
-                        fi
-                        archive=$(find "$BACKUP_DIR" -maxdepth 1 \
-                            -name "${INST_NAME}_repo_${_src}_*.tar.gz" -printf '%T@ %p\n' 2>/dev/null \
-                            | sort -nr | head -1 | cut -d' ' -f2-)
-                        if [[ -z "$archive" ]]; then
-                            log_error "Бэкапы для '${_src}' не найдены в ${BACKUP_DIR}"
-                            return 1
-                        fi
+                        log_error "Не найден архив или недопустимое имя: ${src}"
+                        return 1
                     fi
-
-                    # Валидируем содержимое архива
-                    local top_dirs orig_name
+                    local top_dirs
                     top_dirs=$(tar -tzf "$archive" 2>/dev/null | awk -F/ 'NF>0 && $1!="" {print $1}' | sort -u)
-                    if [[ -z "$top_dirs" || $(printf '%s\n' "$top_dirs" | wc -l) -ne 1 ]]; then
-                        log_error "Архив пуст или содержит несколько top-level каталогов"
+                    if [[ -z "$top_dirs" || "$top_dirs" == *$'\n'* ]]; then
+                        log_error "Архив не содержит одного допустимого корневого каталога"
                         return 1
                     fi
                     orig_name="$top_dirs"
                     if ! validate_repo_name "$orig_name"; then
-                        log_error "Имя в архиве не похоже на имя хранилища: '${orig_name}'"
+                        log_error "Недопустимое имя хранилища в архиве"
                         return 1
                     fi
-                    # Чистый bash вместо awk (см. v2.2.2 в do_repo_restore).
-                    local _entry _has_dir_form=0
-                    while IFS= read -r _entry; do
-                        case "$_entry" in
-                            "${orig_name}"/|"${orig_name}"/?*) _has_dir_form=1; break ;;
-                        esac
-                    done < <(tar -tzf "$archive" 2>/dev/null)
-                    if (( _has_dir_form == 0 )); then
-                        log_error "В архиве top-level '${orig_name}' не является директорией"
+                    newname="${newname:-$orig_name}"
+                    if ! validate_repo_name "$newname"; then
+                        log_error "Недопустимое имя для восстановления: ${newname}"
                         return 1
                     fi
-
-                    # Целевое имя
-                    local target_name="${_as:-$orig_name}"
-                    if ! validate_repo_name "$target_name"; then
-                        log_error "Недопустимое --as имя: '${target_name}'"
-                        return 1
-                    fi
-                    local target="${INST_REPO_DIR}/${target_name}"
-
-                    if [[ -e "$target" ]]; then
-                        if [[ "$target_name" != "$orig_name" ]]; then
-                            log_error "Целевое имя '${target_name}' уже занято: ${target}"
-                            return 1
-                        fi
-                        if [[ $_force -eq 0 ]]; then
-                            log_error "Хранилище '${target_name}' существует. Используйте --force для замены или --as <new> для восстановления как новое."
+                    if [[ -e "${INST_REPO_DIR}/${newname}" || -L "${INST_REPO_DIR}/${newname}" ]]; then
+                        if [[ "$newname" != "$orig_name" || "$force" -ne 1 ]]; then
+                            log_error "Цель существует. Для замены исходного имени укажите --force, или используйте свободное --as"
                             return 1
                         fi
                     fi
-
-                    local was_active=0
-                    if systemctl is-active --quiet "$unit" 2>/dev/null; then
-                        was_active=1
-                        systemctl stop "$unit" 2>/dev/null || true
-                        sleep 1
-                    fi
-
-                    # Распаковка через staging-каталог (см. v2.2.3 в do_repo_restore).
-                    # Это безопасно для replace и rename-сценариев одинаково.
-                    local staging
-                    staging=$(mktemp -d "${INST_REPO_DIR}/.restore-staging.XXXXXX") || {
-                        log_error "Не удалось создать staging-каталог"
-                        if [[ $was_active -eq 1 ]]; then
-                            systemctl start "$unit" 2>/dev/null || true
-                        fi
-                        return 1
-                    }
-                    if ! tar -xzf "$archive" -C "$staging" 2>/dev/null; then
-                        log_error "Ошибка распаковки"
-                        rm -rf "$staging" 2>/dev/null || true
-                        if [[ $was_active -eq 1 ]]; then
-                            systemctl start "$unit" 2>/dev/null || true
-                        fi
-                        return 1
-                    fi
-                    local extracted="${staging}/${orig_name}"
-                    if [[ ! -d "$extracted" ]]; then
-                        log_error "После распаковки '${extracted}' не директория"
-                        rm -rf "$staging" 2>/dev/null || true
-                        if [[ $was_active -eq 1 ]]; then
-                            systemctl start "$unit" 2>/dev/null || true
-                        fi
-                        return 1
-                    fi
-
-                    local rollback_dir=""
-                    if [[ -e "$target" ]]; then
-                        rollback_dir="${target}.pre-restore.$(date +%s)"
-                        if ! mv "$target" "$rollback_dir"; then
-                            log_error "Не удалось переименовать существующий ${target}"
-                            rm -rf "$staging" 2>/dev/null || true
-                            if [[ $was_active -eq 1 ]]; then
-                                systemctl start "$unit" 2>/dev/null || true
-                            fi
-                            return 1
-                        fi
-                    fi
-
-                    if ! mv "$extracted" "$target"; then
-                        log_error "Не удалось переместить ${extracted} → ${target}"
-                        rm -rf "$staging" 2>/dev/null || true
-                        if [[ -n "$rollback_dir" && ! -e "$target" ]]; then
-                            mv "$rollback_dir" "$target" 2>/dev/null || true
-                        fi
-                        if [[ $was_active -eq 1 ]]; then
-                            systemctl start "$unit" 2>/dev/null || true
-                        fi
-                        return 1
-                    fi
-                    rm -rf "$staging" 2>/dev/null || true
-
-                    if [[ ! -d "$target" ]]; then
-                        log_error "Post-condition fail: '${target}' не директория"
-                        if [[ -n "$rollback_dir" ]]; then
-                            rm -f "$target" 2>/dev/null || true
-                            mv "$rollback_dir" "$target" 2>/dev/null || true
-                        fi
-                        if [[ $was_active -eq 1 ]]; then
-                            systemctl start "$unit" 2>/dev/null || true
-                        fi
-                        return 1
-                    fi
-
-                    detect_1c_user
-                    if [[ -n "${SVC_USER:-}" && -n "${SVC_GROUP:-}" ]]; then
-                        chown -R "${SVC_USER}:${SVC_GROUP}" "$target" 2>/dev/null || true
-                    fi
-                    if [[ $was_active -eq 1 ]]; then
-                        systemctl start "$unit" 2>/dev/null || \
-                            log_warn "Служба не стартовала — journalctl -u ${unit}"
-                    fi
-                    log_info "Восстановлено: ${target_name} (из $(basename "$archive"))"
-                    [[ -n "$rollback_dir" ]] && echo "  Прежний вариант: ${rollback_dir}"
+                    with_instance_lock restore_repository_archive "$archive" "$orig_name" "$newname"
                     ;;
                 adopt)
                     # Использование:
@@ -5621,7 +5708,7 @@ unset __args __i
 case "${1:-}" in
     install)       do_full_install ;;
     uninstall)     do_full_uninstall ;;
-    start|stop|restart|status|logs|backup|diagnose|healthcheck)
+    start|stop|restart|status|logs|backup|recovery|diagnose|healthcheck)
         cli_run_on_instance "$1"
         ;;
     errors|errorlog|error-log)
